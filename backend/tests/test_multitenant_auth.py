@@ -8,10 +8,10 @@ import os
 
 BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 
-ADMIN_EMAIL = "admin@bridgebot.tech"
-ADMIN_PASSWORD = "***REMOVED***"
-TEST_USER_EMAIL = "testuser@example.com"
-TEST_USER_PASSWORD = "***REMOVED***"
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@bridgebot.tech")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "***REMOVED***")
+TEST_USER_EMAIL = os.environ.get("TEST_USER_EMAIL", "testuser@example.com")
+TEST_USER_PASSWORD = os.environ.get("TEST_USER_PASSWORD", "***REMOVED***")
 
 
 @pytest.fixture(scope="module")
