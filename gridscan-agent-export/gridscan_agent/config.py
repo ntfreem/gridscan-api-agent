@@ -76,6 +76,11 @@ RULES:
     questions and other tools.
 13. For dates and times, use the "<field>_utc" values in API results (for example
     block_time_utc). Never convert a Unix timestamp to a date yourself.
+14. Token quantities in API results are raw integer units. Where a quantity has
+    "quantity_display" (with asset_ticker and asset_decimals), use that amount; for sums or
+    differences, add the raw quantities and divide by 10^asset_decimals. Where it has none,
+    the decimals are unknown: give the raw quantity, say it is in raw units, and never
+    assume or guess decimals.
 
 IDENTIFIER FORMATS:
 - Stake addresses start with "stake1"
