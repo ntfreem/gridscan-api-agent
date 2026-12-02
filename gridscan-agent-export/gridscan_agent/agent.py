@@ -173,6 +173,49 @@ class GridscanAgent:
 
         return params
 
+    # Assets whose decimals the API doesn't return (its "metadata" is null for them). Source: the
+    # Cardano Token Registry (tokens.cardano.org). Lovelace is ADA with 6 decimals.
+    KNOWN_ASSETS = {
+        "lovelace": ("ADA", 6),
+        "0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854": ("NIGHT", 6),
+    }
+
+    @staticmethod
+    def _display(quantity: int, decimals: int, ticker: str) -> str:
+        whole, frac = divmod(abs(quantity), 10 ** decimals)
+        sign = "-" if quantity < 0 else ""
+        text = f"{sign}{whole:,}" + (f".{frac:0{decimals}d}" if decimals else "")
+        return f"{text} {ticker}".strip()
+
+    @classmethod
+    def _with_amounts(cls, data: Any, known: dict | None = None) -> Any:
+        """A copy of an API response where each raw token quantity whose decimals are known gets
+        "quantity_display" ("46,832.755610 NIGHT") plus "asset_ticker" and "asset_decimals", so the
+        model never guesses decimals. Decimals come from the response's own registry metadata,
+        else KNOWN_ASSETS. The /raw payload is left as it is."""
+        known = cls.KNOWN_ASSETS if known is None else known
+        if isinstance(data, list):
+            return [cls._with_amounts(v, known) for v in data]
+        if not isinstance(data, dict):
+            return data
+        out = {key: cls._with_amounts(value, known) for key, value in data.items()}
+        unit = data.get("unit") or data.get("asset")
+        quantity = data.get("quantity")
+        if isinstance(unit, str) and "quantity_display" not in data and (
+                isinstance(quantity, int) and not isinstance(quantity, bool)
+                or isinstance(quantity, str) and quantity.lstrip("-").isdigit()):
+            meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+            decimals, ticker = meta.get("decimals"), meta.get("ticker") or meta.get("name")
+            if not isinstance(decimals, int) or isinstance(decimals, bool):
+                decimals = None
+            if decimals is None and unit in known:
+                ticker, decimals = known[unit]
+            if decimals is not None and 0 <= decimals <= 18:
+                ticker = ticker or ""
+                out["quantity_display"] = cls._display(int(quantity), decimals, ticker)
+                out["asset_ticker"], out["asset_decimals"] = ticker, decimals
+        return out
+
     @staticmethod
     def _with_utc_times(data: Any) -> Any:
         """A copy of an API response with "<key>_utc" added next to every Unix time in seconds
@@ -222,7 +265,7 @@ class GridscanAgent:
                 "status_code": result["status_code"],
                 "message": result["data"],
             }
-        result_text = json.dumps(self._with_utc_times(payload), indent=2, default=str)
+        result_text = json.dumps(self._with_amounts(self._with_utc_times(payload)), indent=2, default=str)
 
         # Cap what the model sees; the complete payload is still returned for /raw output.
         if len(result_text) > 50000:
