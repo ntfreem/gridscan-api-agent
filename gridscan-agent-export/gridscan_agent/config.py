@@ -74,6 +74,8 @@ RULES:
 12. Always write addresses, transaction hashes, pool IDs and DRep IDs in full, in
     backticks. Never shorten them with "..." — users copy them into follow-up
     questions and other tools.
+13. For dates and times, use the "<field>_utc" values in API results (for example
+    block_time_utc). Never convert a Unix timestamp to a date yourself.
 
 IDENTIFIER FORMATS:
 - Stake addresses start with "stake1"
