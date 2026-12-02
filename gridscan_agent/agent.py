@@ -11,6 +11,7 @@ Supports two backends:
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 import litellm
@@ -172,6 +173,26 @@ class GridscanAgent:
 
         return params
 
+    @staticmethod
+    def _with_utc_times(data: Any) -> Any:
+        """A copy of an API response with "<key>_utc" added next to every Unix time in seconds
+        (``time``, ``block_time``, ``start_time``...), so the model reads dates instead of
+        converting timestamps itself, which it gets wrong. The /raw payload is left as it is."""
+        if isinstance(data, list):
+            return [GridscanAgent._with_utc_times(v) for v in data]
+        if not isinstance(data, dict):
+            return data
+        out = {}
+        for key, value in data.items():
+            out[key] = GridscanAgent._with_utc_times(value)
+            if (key == "time" or key.endswith("_time")) and f"{key}_utc" not in data:
+                seconds = value if isinstance(value, int) and not isinstance(value, bool) else (
+                    int(value) if isinstance(value, str) and value.isdigit() else None)
+                if seconds is not None and 1_000_000_000 <= seconds <= 4_102_444_800:
+                    out[f"{key}_utc"] = datetime.fromtimestamp(seconds, timezone.utc).strftime(
+                        "%Y-%m-%d %H:%M:%S UTC")
+        return out
+
     async def _execute_tool(self, tool_name: str, arguments: dict | str) -> tuple[str, Any]:
         """Execute a single tool call.
 
@@ -201,7 +222,7 @@ class GridscanAgent:
                 "status_code": result["status_code"],
                 "message": result["data"],
             }
-        result_text = json.dumps(payload, indent=2, default=str)
+        result_text = json.dumps(self._with_utc_times(payload), indent=2, default=str)
 
         # Cap what the model sees; the complete payload is still returned for /raw output.
         if len(result_text) > 50000:
