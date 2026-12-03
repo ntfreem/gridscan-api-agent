@@ -153,7 +153,8 @@ The tests use a fake API and a fake model, so they need no keys or network.
 
 These are documented here so nobody is surprised. Fixes will follow in separate PRs.
 
-1. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
+1. **Sessions live in memory.** They're lost on restart, and separate worker processes don't share
+   them. (They are bounded: idle sessions are forgotten after an hour, and at most 1,000 are kept.)
 2. **One shared key:** `AGENT_API_KEY` is a single key for everyone, and every key holder can read
    every session. For per-user access, embed the agent in your own API (integration guide, option B).
 3. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`

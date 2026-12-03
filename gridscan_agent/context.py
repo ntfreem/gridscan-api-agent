@@ -178,18 +178,41 @@ class ConversationContext:
         memory = ctx.get_memory("session-1")
     """
 
-    def __init__(self, max_messages: int = 20):
+    def __init__(self, max_messages: int = 20, session_ttl_seconds: int = 3600, max_sessions: int = 1000):
+        """``session_ttl_seconds``: forget a session idle this long (0 = never).
+        ``max_sessions``: most sessions kept; at the limit the least recently active is dropped
+        to make room for a new one (0 = no limit)."""
         self.max_messages = max_messages
+        self.session_ttl_seconds = session_ttl_seconds
+        self.max_sessions = max_sessions
         self._sessions: dict[str, dict[str, Any]] = {}
 
+    def _expired(self, session: dict, now: float) -> bool:
+        return self.session_ttl_seconds > 0 and now - session["last_active"] > self.session_ttl_seconds
+
     def _ensure_session(self, session_id: str):
-        if session_id not in self._sessions:
-            self._sessions[session_id] = {
-                "messages": [],
-                "memory": SessionMemory(),
-                "created_at": time.time(),
-                "last_active": time.time(),
-            }
+        now = time.time()
+        existing = self._sessions.get(session_id)
+        if existing is not None and not self._expired(existing, now):
+            return
+        # Only a new session adds memory, so this is where old ones are let go.
+        if self.session_ttl_seconds > 0:
+            self.cleanup_stale(self.session_ttl_seconds)
+        if self.max_sessions > 0:
+            while len(self._sessions) >= self.max_sessions:
+                oldest = min(self._sessions, key=lambda sid: self._sessions[sid]["last_active"])
+                del self._sessions[oldest]
+        self._sessions[session_id] = {
+            "messages": [],
+            "memory": SessionMemory(),
+            "created_at": now,
+            "last_active": now,
+        }
+
+    def has_session(self, session_id: str) -> bool:
+        """Whether the session exists and hasn't expired. Unlike get_memory(), never creates one."""
+        session = self._sessions.get(session_id)
+        return session is not None and not self._expired(session, time.time())
 
     def _extract_identifiers(self, text: str, session_id: str, set_last: bool = True):
         """Scan text for Cardano identifiers and add them to session memory."""
@@ -337,8 +360,9 @@ class ConversationContext:
             del self._sessions[session_id]
 
     def list_sessions(self) -> list[str]:
-        """Return all active session IDs."""
-        return list(self._sessions.keys())
+        """Return all active (unexpired) session IDs."""
+        now = time.time()
+        return [sid for sid, s in self._sessions.items() if not self._expired(s, now)]
 
     def _trim(self, session_id: str):
         """Keep only the last max_messages messages."""
