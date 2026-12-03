@@ -17,13 +17,21 @@ BIG = [{"tx_hash": f"{i:064x}", "json_metadata": {"name": "x" * 400}} for i in r
 TOOL = {"name": "metadata_txs", "description": "d", "input_schema": {"type": "object", "properties": {}}}
 
 
+
+def _async(fn):
+    """Wrap a fake sync completion() as the async acompletion() the agent awaits."""
+    async def acompletion(**params):
+        return fn(**params)
+    return acompletion
+
 class FakeAPI:
     def __init__(self):
         self.call_log = []
 
     async def call_tool(self, tool_def, arguments):
         self.call_log.append({"endpoint": "GET /api/metadata/txs/labels/721", "status": 200, "duration_ms": 1, "success": True})
-        return {"success": True, "status_code": 200, "data": BIG}
+        return {"success": True, "status_code": 200, "data": BIG,
+                "endpoint": "GET /api/metadata/txs/labels/721", "duration_ms": 1}
 
     async def close(self):
         pass
@@ -58,7 +66,7 @@ def _agent():
 
 
 def test_raw_returns_complete_payload_over_the_model_cap(monkeypatch):
-    monkeypatch.setattr(agent_mod.litellm, "completion", _completion_script())
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(_completion_script()))
     result = asyncio.run(_agent().chat("s1", "/raw show label 721 transactions"))
     assert len(json.dumps(BIG, indent=2)) > 50000
     raw = result["raw_json"]

@@ -195,9 +195,10 @@ Other methods on `GridscanAgent`:
 
 Things to know:
 
-- **Concurrency:** each `chat()` currently blocks the event loop while waiting for Claude (known
-  issue 1 in [Build and run](BUILD_AND_RUN.md#known-issues)). Under load, run several worker
-  processes; note that each process then has its own sessions.
+- **Concurrency:** `chat()` is fully async, so one process serves many chats at once. Avoid
+  sending two messages for the *same* session at the same time: their history would interleave.
+  If you run several worker processes, each has its own sessions, so route a session to one
+  worker (sticky sessions) or keep one process.
 - **Memory is in-process:** sessions are lost on restart and never expire on their own. Call
   `agent._context.cleanup_stale(max_age_seconds=3600)` periodically if the process runs for a long time.
 - **Keys:** use only the keyword arguments shown, or `AgentConfig`. If `anthropic_api_key` is empty,
