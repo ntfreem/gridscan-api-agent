@@ -8,16 +8,25 @@ Usage:
     uvicorn gridscan_agent.test_server:app --port 8099
     # or
     python -m gridscan_agent.test_server
+
+Security settings (environment variables):
+    AGENT_API_KEY       If set, every /api/* request except /api/health must send it in the
+                        X-API-Key header. The web pages ask for it once and keep it in the browser.
+    AGENT_CORS_ORIGINS  Comma-separated origins (https://app.example.com) whose pages may call this
+                        API from a browser. Default: none; the pages served here always work.
+    AGENT_HOST          Interface for `python -m gridscan_agent.test_server`. Default 127.0.0.1
+                        (this machine only); 0.0.0.0 listens on every interface.
 """
+import hmac
 import os
 import json
 import uuid
 import asyncio
 import logging
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from gridscan_agent import GridscanAgent, AgentConfig
@@ -31,12 +40,34 @@ app = FastAPI(
     version="1.0.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Paths anyone may call without the API key: liveness checks only.
+OPEN_API_PATHS = {"/api/health"}
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """With AGENT_API_KEY set, every /api/* request except OPEN_API_PATHS needs a matching
+    X-API-Key header."""
+    expected = os.environ.get("AGENT_API_KEY", "")
+    path = request.url.path
+    if (expected and path.startswith("/api/") and path not in OPEN_API_PATHS
+            and request.method != "OPTIONS"):
+        given = request.headers.get("x-api-key", "")
+        if not hmac.compare_digest(given.encode(), expected.encode()):
+            return JSONResponse({"detail": "Missing or wrong X-API-Key header"}, status_code=401)
+    return await call_next(request)
+
+
+# Browsers may call this API only from pages served here, unless AGENT_CORS_ORIGINS lists others.
+# (Added after the key check, so it runs first and answers CORS preflight requests itself.)
+CORS_ORIGINS = [o.strip() for o in os.environ.get("AGENT_CORS_ORIGINS", "").split(",") if o.strip()]
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type", "X-API-Key"],
+    )
 
 # Global agent instance — initialized on startup
 _agent: GridscanAgent | None = None
@@ -52,6 +83,9 @@ async def startup():
         gridscan_base_url=os.environ.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io"),
     )
     _agent = GridscanAgent(config=config)
+    if not os.environ.get("AGENT_API_KEY"):
+        logger.warning("AGENT_API_KEY is not set: anyone who can reach this server can chat (on your "
+                       "Anthropic bill) and read every session. Set it before exposing the server.")
     # Lazy init — tools loaded on first chat call
     logger.info("Agent created (tools load on first request)")
 
@@ -247,13 +281,30 @@ TEST_UI_HTML = """<!DOCTYPE html>
   </div>
 </div>
 <script>
+// Adds the X-API-Key header when this server needs one; asks for the key once, on the first 401.
+const KEY_NAME = 'gridscanAgentApiKey';
+async function apiFetch(path, options) {
+  options = options || {};
+  for (let attempt = 0; ; attempt++) {
+    const headers = Object.assign({}, options.headers || {});
+    const key = localStorage.getItem(KEY_NAME);
+    if (key) headers['X-API-Key'] = key;
+    const res = await fetch(path, Object.assign({}, options, {headers: headers}));
+    if (res.status !== 401 || attempt > 0) return res;
+    const entered = prompt('This server needs its API key (AGENT_API_KEY):');
+    if (!entered) return res;
+    localStorage.setItem(KEY_NAME, entered.trim());
+  }
+}
+</script>
+<script>
 const chatEl = document.getElementById('chat');
 const inputEl = document.getElementById('input');
 const btnEl = document.getElementById('btn');
 let sessionId = 'test-' + Math.random().toString(36).slice(2, 8);
 document.getElementById('session').textContent = 'Session: ' + sessionId;
 
-fetch('/api/tools').then(r=>r.json()).then(d=>{
+apiFetch('/api/tools').then(r=>r.json()).then(d=>{
   document.getElementById('tools').textContent = d.count + ' tools loaded';
 });
 
@@ -289,7 +340,7 @@ async function send() {
   addMsg('system', 'Thinking...');
 
   try {
-    const res = await fetch('/api/chat', {
+    const res = await apiFetch('/api/chat', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ message: msg, session_id: sessionId }),
@@ -416,9 +467,26 @@ ANALYTICS_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+// Adds the X-API-Key header when this server needs one; asks for the key once, on the first 401.
+const KEY_NAME = 'gridscanAgentApiKey';
+async function apiFetch(path, options) {
+  options = options || {};
+  for (let attempt = 0; ; attempt++) {
+    const headers = Object.assign({}, options.headers || {});
+    const key = localStorage.getItem(KEY_NAME);
+    if (key) headers['X-API-Key'] = key;
+    const res = await fetch(path, Object.assign({}, options, {headers: headers}));
+    if (res.status !== 401 || attempt > 0) return res;
+    const entered = prompt('This server needs its API key (AGENT_API_KEY):');
+    if (!entered) return res;
+    localStorage.setItem(KEY_NAME, entered.trim());
+  }
+}
+</script>
+<script>
 async function loadAnalytics() {
   try {
-    const res = await fetch('/api/analytics');
+    const res = await apiFetch('/api/analytics');
     const data = await res.json();
     renderStats(data);
     renderTable(data);
@@ -506,7 +574,12 @@ setInterval(loadAnalytics, 10000);
 """
 
 
-if __name__ == "__main__":
+def main():
     import uvicorn
+    host = os.environ.get("AGENT_HOST", "127.0.0.1")
     port = int(os.environ.get("AGENT_TEST_PORT", "8099"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()
