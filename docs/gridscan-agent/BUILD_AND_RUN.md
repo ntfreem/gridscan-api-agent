@@ -132,9 +132,7 @@ The tests use a fake API and a fake model, so they need no keys or network.
 
 These are documented here so nobody is surprised. Fixes will follow in separate PRs.
 
-1. **The server handles one model call at a time.** The model call (`litellm.completion`) is
-   synchronous inside `async chat()`, so the whole server waits on each one.
-2. **The bundled server has no authentication**, and its CORS setting allows any origin.
-3. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
-4. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
+1. **The bundled server has no authentication**, and its CORS setting allows any origin.
+2. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
+3. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
    must be edited together. Only the export copy can be installed with pip.

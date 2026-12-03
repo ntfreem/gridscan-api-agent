@@ -26,6 +26,13 @@ TOOLS = {n: {"name": n, "description": "d", "input_schema": {"type": "object", "
          for n in ("address_transactions", "tx_utxos")}
 
 
+
+def _async(fn):
+    """Wrap a fake sync completion() as the async acompletion() the agent awaits."""
+    async def acompletion(**params):
+        return fn(**params)
+    return acompletion
+
 class FakeAPI:
     def __init__(self):
         self.call_log = []
@@ -39,7 +46,7 @@ class FakeAPI:
         else:
             ok, data, ep = False, "Not found", f"GET /api/txs/{arguments.get('hash')}/utxos"
         self.call_log.append({"endpoint": ep, "status": 200 if ok else 404, "duration_ms": 1, "success": ok})
-        return {"success": ok, "status_code": 200 if ok else 404, "data": data}
+        return {"success": ok, "status_code": 200 if ok else 404, "data": data, "endpoint": ep, "duration_ms": 1}
 
     async def close(self):
         pass
@@ -86,7 +93,7 @@ def test_tx_ending_92b_resolves_to_the_full_hash_from_an_earlier_api_result(monk
             return _tool_turn("tx_utxos", {"hash": TX})
         return step
 
-    monkeypatch.setattr(agent_mod.litellm, "completion", completion)
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(completion))
     a = _agent()
     asyncio.run(a.chat("s1", ADDR))
     result = asyncio.run(a.chat("s1", "show me all inputs for tx ending 92b"))
@@ -123,7 +130,7 @@ def test_ambiguous_fragment_lists_candidates():
 
 def test_failed_calls_are_not_remembered(monkeypatch):
     script = [_tool_turn("tx_utxos", {"hash": "c" * 64}), _text("not found")]
-    monkeypatch.setattr(agent_mod.litellm, "completion", lambda **p: script.pop(0))
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(lambda **p: script.pop(0)))
     a = _agent()
     asyncio.run(a.chat("s2", "inputs please"))
     mem = a.get_session_memory("s2")

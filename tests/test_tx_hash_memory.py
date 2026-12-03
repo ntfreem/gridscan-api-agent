@@ -26,13 +26,21 @@ UTXOS = {"hash": TX, "inputs": [{"address": ADDR, "tx_hash": SOURCE, "output_ind
 TOOLS = {n: {"name": n, "description": "d", "input_schema": {"type": "object", "properties": {}}} for n in ("tx_utxos", "tx_info")}
 
 
+
+def _async(fn):
+    """Wrap a fake sync completion() as the async acompletion() the agent awaits."""
+    async def acompletion(**params):
+        return fn(**params)
+    return acompletion
+
 class FakeAPI:
     def __init__(self):
         self.call_log = []
 
     async def call_tool(self, tool_def, arguments):
         self.call_log.append({"endpoint": f"GET /api/txs/{arguments.get('hash')}", "status": 200, "duration_ms": 1, "success": True})
-        return {"success": True, "status_code": 200, "data": UTXOS}
+        return {"success": True, "status_code": 200, "data": UTXOS,
+                "endpoint": f"GET /api/txs/{arguments.get('hash')}", "duration_ms": 1}
 
     async def close(self):
         pass
@@ -72,7 +80,7 @@ def test_tx_hashes_are_remembered():
 def test_that_transaction_is_the_one_looked_up_not_the_last_thing_the_reply_mentioned(monkeypatch):
     replies = [_tool_turn("tx_utxos", {"hash": TX}),
                _text(f"Inputs of `{TX}`: 1 input from `{ADDR}`, source tx `{OTHER_TX}`, stake address `{STAKE}`.")]
-    monkeypatch.setattr(agent_mod.litellm, "completion", lambda **p: replies.pop(0))
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(lambda **p: replies.pop(0)))
     a = _agent()
     asyncio.run(a.chat("s", "show me all inputs for tx ending 92b"))
     mem = a.get_session_memory("s")
@@ -91,7 +99,7 @@ def test_a_message_naming_an_identifier_still_sets_the_last_entity():
 def test_shortened_identifiers_in_the_reply_are_written_in_full(monkeypatch):
     replies = [_tool_turn("tx_utxos", {"hash": TX}),
                _text("Inputs for `43ab5bc9...7d6192b`: `addr1qxnfu7...5td45t`, source `62563c3b…376dea`, unknown `deadbeef...cafe12`.")]
-    monkeypatch.setattr(agent_mod.litellm, "completion", lambda **p: replies.pop(0))
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(lambda **p: replies.pop(0)))
     a = _agent()
     reply = asyncio.run(a.chat("s", "show me all inputs for tx ending 92b"))["reply"]
     assert f"`{TX}`" in reply and f"`{ADDR}`" in reply and f"`{SOURCE}`" in reply
@@ -107,6 +115,6 @@ def test_ambiguous_shortened_form_is_left_alone():
 
 def test_raw_json_is_not_rewritten(monkeypatch):
     replies = [_tool_turn("tx_utxos", {"hash": TX}), _text("ignored")]
-    monkeypatch.setattr(agent_mod.litellm, "completion", lambda **p: replies.pop(0))
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", _async(lambda **p: replies.pop(0)))
     raw = asyncio.run(_agent().chat("s", "/raw inputs of 43ab5bc9...7d6192b"))
     assert json.loads(raw["reply"].split("```json\n", 1)[1].rsplit("\n```", 1)[0]) == UTXOS

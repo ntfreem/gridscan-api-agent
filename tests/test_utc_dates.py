@@ -50,7 +50,7 @@ def test_only_time_fields_holding_unix_seconds():
 
 
 def test_model_sees_dates_but_raw_payload_is_unchanged():
-    text, payload = asyncio.run(_agent(TXS).execute_tool_for_test("address_txs", {}))
+    text, payload, _ = asyncio.run(_agent(TXS).execute_tool_for_test("address_txs", {}))
     seen = json.loads(text)
     assert seen[0]["block_time_utc"] == "2026-08-24 18:57:05 UTC" and seen[0]["block_time"] == 1787597825
     assert payload == TXS and "block_time_utc" not in payload[0]
