@@ -8,6 +8,7 @@ Supports two backends:
   1. Emergent universal key (EMERGENT_LLM_KEY) — via litellm proxy
   2. Raw Anthropic SDK (ANTHROPIC_API_KEY) — for standalone/exported usage
 """
+import asyncio
 import json
 import logging
 import os
@@ -84,14 +85,21 @@ class GridscanAgent:
         self._tools_anthropic_format: list[dict] = []  # Native Anthropic format
         self._tool_map: dict[str, dict] = {}
         self._initialized = False
+        self._init_lock = asyncio.Lock()
 
     async def initialize(self):
-        """Load the OpenAPI spec and build tool definitions. Call once."""
+        """Load the OpenAPI spec and build tool definitions. Safe to call more than once, and from
+        concurrent chats: the first caller loads the tools while the others wait for it."""
         if self._initialized:
             return
+        async with self._init_lock:
+            if not self._initialized:
+                await self._load_tools()
 
+    async def _load_tools(self):
         logger.info(f"Loading OpenAPI spec from {self.config.openapi_spec_url}")
-        spec = load_openapi_spec(self.config.openapi_spec_url)
+        # The spec fetch is a blocking HTTP call: run it in a thread so other chats keep going.
+        spec = await asyncio.to_thread(load_openapi_spec, self.config.openapi_spec_url)
 
         self._tools = build_tool_definitions(
             spec,
@@ -149,7 +157,7 @@ class GridscanAgent:
         return "\n".join(lines)
 
     def _build_litellm_params(self, messages: list, system_prompt: str) -> dict:
-        """Build the litellm.completion() params for either Emergent or raw Anthropic."""
+        """Build the litellm.acompletion() params for either Emergent or raw Anthropic."""
         # Prepend system message
         full_messages = [{"role": "system", "content": system_prompt}] + messages
 
@@ -236,16 +244,20 @@ class GridscanAgent:
                         "%Y-%m-%d %H:%M:%S UTC")
         return out
 
-    async def _execute_tool(self, tool_name: str, arguments: dict | str) -> tuple[str, Any]:
+    async def _execute_tool(self, tool_name: str, arguments: dict | str) -> tuple[str, Any, dict]:
         """Execute a single tool call.
 
-        Returns ``(result_text, payload)``: ``result_text`` is what the model sees (capped at
-        50,000 characters to protect its context); ``payload`` is the complete API response,
-        never truncated, for /raw output."""
+        Returns ``(result_text, payload, call)``: ``result_text`` is what the model sees (capped
+        at 50,000 characters to protect its context); ``payload`` is the complete API response,
+        never truncated, for /raw output; ``call`` describes this call (endpoint, status_code,
+        duration_ms, success). ``call`` comes from this call's own result, not the shared call
+        log: a tool name the model made up never reaches the API, so the log's last entry would
+        be an earlier call."""
         tool_def = self._tool_map.get(tool_name)
         if not tool_def:
             payload = {"error": True, "message": f"Unknown tool: {tool_name}"}
-            return json.dumps(payload), payload
+            call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False}
+            return json.dumps(payload), payload, call
 
         # Arguments might be a JSON string
         if isinstance(arguments, str):
@@ -256,6 +268,12 @@ class GridscanAgent:
 
         logger.info(f"Tool call: {tool_name}({json.dumps(arguments)[:200]})")
         result = await self._api.call_tool(tool_def, arguments)
+        call = {
+            "endpoint": result.get("endpoint", tool_name),
+            "status_code": result.get("status_code", 0),
+            "duration_ms": result.get("duration_ms", 0),
+            "success": bool(result.get("success")),
+        }
 
         if result["success"]:
             payload = result["data"]
@@ -271,7 +289,7 @@ class GridscanAgent:
         if len(result_text) > 50000:
             result_text = result_text[:50000] + "\n... (truncated)"
 
-        return result_text, payload
+        return result_text, payload, call
 
     async def chat(self, session_id: str, user_message: str) -> dict[str, Any]:
         """
@@ -384,7 +402,7 @@ class GridscanAgent:
             params = self._build_litellm_params(oai_messages, system_prompt)
 
             try:
-                response = litellm.completion(**params)
+                response = await litellm.acompletion(**params)
             except Exception as e:
                 logger.error(f"LLM call failed: {e}")
                 return {
@@ -428,25 +446,18 @@ class GridscanAgent:
                     except json.JSONDecodeError:
                         args = {}
 
-                    result_text, payload = await self._execute_tool(tool_name, args)
-                    if self._api.call_log and self._api.call_log[-1].get("success"):
+                    result_text, payload, call = await self._execute_tool(tool_name, args)
+                    if call["success"]:
                         # Keep the full identifiers: the result itself is gone after this turn.
                         self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {}, payload)
-                    tool_calls_made.append({
-                        "tool": tool_name,
-                        "endpoint": self._api.call_log[-1].get("endpoint", "?") if self._api.call_log else tool_name,
-                        "status_code": self._api.call_log[-1].get("status", 0) if self._api.call_log else 0,
-                        "duration_ms": self._api.call_log[-1].get("duration_ms", 0) if self._api.call_log else 0,
-                        "success": self._api.call_log[-1].get("success", False) if self._api.call_log else False,
-                        "arguments": args,
-                    })
+                    tool_calls_made.append({"tool": tool_name, **call, "arguments": args})
 
                     # Capture raw JSON for /raw mode: the complete API response, not the
                     # copy capped for the model (which no longer parses once cut).
                     if raw_mode:
                         raw_json_responses.append({
                             "tool": tool_name,
-                            "endpoint": self._api.call_log[-1].get("endpoint", "?") if self._api.call_log else tool_name,
+                            "endpoint": call["endpoint"],
                             "data": payload,
                         })
 
