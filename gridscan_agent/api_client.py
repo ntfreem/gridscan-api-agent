@@ -8,6 +8,7 @@ import time
 import json
 import asyncio
 import logging
+from collections import deque
 from typing import Any
 
 import httpx
@@ -53,13 +54,20 @@ class GridscanAPIClient:
         api_key: str = "",
         timeout: int = 30,
         max_per_minute: int = 50,
+        max_log_entries: int = 10_000,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.rate_limiter = RateLimiter(max_per_minute)
         self._client = httpx.AsyncClient(timeout=timeout)
-        self._call_log: list[dict] = []
+        # The log keeps the most recent calls only; analytics are counted as calls happen, so they
+        # still cover every call since start-up.
+        self._call_log: deque[dict] = deque(maxlen=max_log_entries or None)
+        self._stats: dict[str, dict] = {}
+        self._total_calls = 0
+        self._total_errors = 0
+        self._total_ms = 0
 
     async def call_tool(self, tool_def: dict, arguments: dict[str, Any]) -> dict:
         """
@@ -157,50 +165,53 @@ class GridscanAPIClient:
             }
 
         # Log the call
-        self._call_log.append({
+        entry = {
             "tool": tool_def["name"],
             "endpoint": result["endpoint"],
             "status": result["status_code"],
             "duration_ms": duration_ms,
             "success": result["success"],
             "timestamp": time.time(),
-        })
+        }
+        self._call_log.append(entry)
+        self._count(entry)
         logger.info(f"API call: {result['endpoint']} → {result['status_code']} ({duration_ms}ms)")
 
         return result
 
+    def _count(self, c: dict):
+        """Add one call to the running analytics totals."""
+        self._total_calls += 1
+        self._total_ms += c["duration_ms"]
+        if not c["success"]:
+            self._total_errors += 1
+        s = self._stats.setdefault(c["tool"], {
+            "calls": 0, "errors": 0, "total_ms": 0,
+            "min_ms": float("inf"), "max_ms": 0,
+            "last_status": 0, "endpoint_path": c.get("endpoint", ""),
+        })
+        s["calls"] += 1
+        s["total_ms"] += c["duration_ms"]
+        s["min_ms"] = min(s["min_ms"], c["duration_ms"])
+        s["max_ms"] = max(s["max_ms"], c["duration_ms"])
+        s["last_status"] = c["status"]
+        if not c["success"]:
+            s["errors"] += 1
+
     @property
     def call_log(self) -> list[dict]:
-        """Return the full call log for auditing."""
-        return self._call_log.copy()
+        """The most recent calls (up to max_log_entries), oldest first, for auditing."""
+        return list(self._call_log)
 
     def get_analytics(self) -> dict:
-        """Aggregate call log into analytics: usage by endpoint, error rates, latency stats."""
-        if not self._call_log:
+        """Analytics for every call since start-up: usage by endpoint, error rates, latency stats."""
+        if not self._total_calls:
             return {"total_calls": 0, "endpoints": {}, "errors": 0, "avg_duration_ms": 0}
 
-        total = len(self._call_log)
-        errors = sum(1 for c in self._call_log if not c["success"])
-        total_duration = sum(c["duration_ms"] for c in self._call_log)
-
-        # Per-endpoint stats
-        ep_stats: dict[str, dict] = {}
-        for c in self._call_log:
-            ep = c["tool"]
-            if ep not in ep_stats:
-                ep_stats[ep] = {
-                    "calls": 0, "errors": 0, "total_ms": 0,
-                    "min_ms": float("inf"), "max_ms": 0,
-                    "last_status": 0, "endpoint_path": c.get("endpoint", ""),
-                }
-            s = ep_stats[ep]
-            s["calls"] += 1
-            s["total_ms"] += c["duration_ms"]
-            s["min_ms"] = min(s["min_ms"], c["duration_ms"])
-            s["max_ms"] = max(s["max_ms"], c["duration_ms"])
-            s["last_status"] = c["status"]
-            if not c["success"]:
-                s["errors"] += 1
+        total = self._total_calls
+        errors = self._total_errors
+        total_duration = self._total_ms
+        ep_stats = self._stats
 
         # Compute averages and sort by call count
         endpoints = {}

@@ -27,6 +27,9 @@ class AgentConfig:
 
     # --- Context / Memory ---
     max_context_messages: int = 20   # messages kept per session
+    session_ttl_seconds: int = 3600  # forget a session idle this long (0 = never)
+    max_sessions: int = 1000         # most sessions kept; the least recently active go first (0 = no limit)
+    max_call_log_entries: int = 10_000  # recent API calls kept for the log; analytics count every call
     max_tool_calls_per_turn: int = 5 # prevent runaway loops
 
     # --- Behaviour ---
