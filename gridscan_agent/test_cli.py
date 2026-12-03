@@ -89,7 +89,7 @@ async def main():
                 for entry in log[-10:]:
                     status_color = "green" if entry["success"] else "red"
                     print_colored(
-                        f"  {entry['endpoint']:50} {entry['status_code']} ({entry['duration_ms']}ms)",
+                        f"  {entry['endpoint']:50} {entry['status']} ({entry['duration_ms']}ms)",
                         status_color
                     )
             continue
@@ -130,5 +130,10 @@ async def main():
     print_colored("\n  Goodbye!", "dim")
 
 
-if __name__ == "__main__":
+def cli():
+    """Entry point for the gridscan-agent-cli command (console scripts can't be async)."""
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    cli()
