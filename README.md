@@ -76,9 +76,9 @@ uvicorn gridscan_agent.test_server:app --port 8099
 
 ## Status
 
-This is a working prototype. Before running it anywhere public, read
-[Known issues](docs/gridscan-agent/BUILD_AND_RUN.md#known-issues), in particular: the bundled
-server has **no authentication**, and sessions live only in memory.
+This is a working prototype. Before exposing the server beyond your own machine, set
+`AGENT_API_KEY` (see [Securing the server](docs/gridscan-agent/BUILD_AND_RUN.md#securing-the-server)),
+and read the [Known issues](docs/gridscan-agent/BUILD_AND_RUN.md#known-issues): sessions live only in memory.
 
 ## License
 
