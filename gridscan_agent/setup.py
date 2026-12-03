@@ -19,6 +19,7 @@ setup(
     install_requires=[
         "anthropic>=0.40.0",
         "httpx>=0.25.0",
+        "litellm>=1.0.0",
         "fastapi>=0.100.0",
         "uvicorn>=0.23.0",
         "pydantic>=2.0.0",
@@ -28,7 +29,7 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "gridscan-agent-cli=gridscan_agent.test_cli:main",
+            "gridscan-agent-cli=gridscan_agent.test_cli:cli",
         ],
     },
     classifiers=[
