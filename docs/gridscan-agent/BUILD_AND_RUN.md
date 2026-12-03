@@ -56,6 +56,9 @@ The agent reads these environment variables:
 | `AGENT_MODEL` | no | `claude-sonnet-4-5-20250929` | web server only (the CLI uses `--model`) |
 | `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | web server only (the CLI uses `--base-url`) |
 | `AGENT_TEST_PORT` | no | `8099` | `python -m gridscan_agent.test_server` only |
+| `AGENT_HOST` | no | `127.0.0.1` | `python -m gridscan_agent.test_server` only. `0.0.0.0` listens on every network interface. |
+| `AGENT_API_KEY` | no, but set it before exposing the server | — | web server: see [Securing the server](#securing-the-server) |
+| `AGENT_CORS_ORIGINS` | no | none | web server: see [Securing the server](#securing-the-server) |
 | `EMERGENT_LLM_KEY` | no | — | Only for the Emergent hosting platform; used only when `ANTHROPIC_API_KEY` is unset |
 
 ```bash
@@ -90,11 +93,29 @@ curl -s -X POST localhost:8099/api/chat \
   -d '{"message": "Show me the latest block", "session_id": "demo"}'
 ```
 
-> **The server has no authentication, and it allows requests from any website (CORS `*`).**
-> Anyone who can reach it can chat (on your Anthropic bill) and read every session's memory.
-> `uvicorn` as shown binds to `127.0.0.1` only, which is safe. `python -m gridscan_agent.test_server`
-> binds to `0.0.0.0` (every network interface), so use it only on a trusted network. To expose the
-> agent, put it behind your own API (see the [integration guide](API_INTEGRATION.md)).
+### Securing the server
+
+By default the server only listens on this machine (`127.0.0.1`), and that is safe as it is. Before
+anything else can reach it (another machine, a container port, a tunnel), set an API key:
+
+```bash
+export AGENT_API_KEY="$(openssl rand -hex 32)"    # or any long random string; keep it secret
+uvicorn gridscan_agent.test_server:app --host 0.0.0.0 --port 8099
+```
+
+- Every `/api/*` request must then send the header `X-API-Key: <the key>`; without it the server
+  answers `401`. `/api/health` stays open for uptime checks.
+- The chat UI and analytics pages ask for the key the first time, then keep it in that browser
+  (`localStorage`). To change it, clear the site data or run
+  `localStorage.removeItem('gridscanAgentApiKey')` in the browser console.
+- Without `AGENT_API_KEY`, the server logs a warning at startup and anyone who can reach it can chat
+  (on your Anthropic bill) and read every session.
+- **Browsers on other websites:** by default, only the pages this server serves can call its API
+  from a browser. To let your own web app call it directly, list that app's origins:
+  `export AGENT_CORS_ORIGINS="https://app.example.com,https://admin.example.com"`.
+  Servers and scripts (curl, Python) aren't affected by CORS.
+- The key travels in a header, so use HTTPS (a reverse proxy such as nginx or Caddy) on any
+  network you don't control.
 
 ## 5. Or run the terminal chat
 
@@ -132,7 +153,8 @@ The tests use a fake API and a fake model, so they need no keys or network.
 
 These are documented here so nobody is surprised. Fixes will follow in separate PRs.
 
-1. **The bundled server has no authentication**, and its CORS setting allows any origin.
-2. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
+1. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
+2. **One shared key:** `AGENT_API_KEY` is a single key for everyone, and every key holder can read
+   every session. For per-user access, embed the agent in your own API (integration guide, option B).
 3. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
    must be edited together. Only the export copy can be installed with pip.

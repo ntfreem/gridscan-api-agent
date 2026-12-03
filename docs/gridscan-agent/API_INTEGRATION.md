@@ -16,6 +16,20 @@ To install and run, see [Build and run](BUILD_AND_RUN.md) first.
 
 Start the server (`uvicorn gridscan_agent.test_server:app --port 8099`), then call it from your app.
 
+### Authentication
+
+If the server was started with `AGENT_API_KEY` set (see
+[Securing the server](BUILD_AND_RUN.md#securing-the-server)), send it on every `/api/*` request
+except `/api/health`:
+
+```
+X-API-Key: <the key>
+```
+
+A missing or wrong key gets `401 {"detail": "Missing or wrong X-API-Key header"}`. The examples
+below read the key from the `AGENT_API_KEY` environment variable; if the server has no key, the
+header is simply ignored.
+
 ### `POST /api/chat`
 
 Request:
@@ -65,6 +79,7 @@ Errors:
 | Status | When |
 |---|---|
 | `400` | `message` is empty |
+| `401` | The server has `AGENT_API_KEY` set and the `X-API-Key` header is missing or wrong |
 | `500` | Unexpected failure inside the agent |
 | `200` with `reply` starting `LLM error:` | The call to Claude failed (bad key, rate limit, outage). **Check for this prefix**: the status is still 200. |
 
@@ -95,16 +110,20 @@ curl:
 
 ```bash
 curl -s -X POST localhost:8099/api/chat -H 'Content-Type: application/json' \
+  -H "X-API-Key: $AGENT_API_KEY" \
   -d '{"message": "Show me the latest block", "session_id": "demo"}'
 ```
 
 Python:
 
 ```python
+import os
 import httpx
 
+HEADERS = {"X-API-Key": os.environ.get("AGENT_API_KEY", "")}
+
 def ask(message: str, session_id: str) -> str:
-    r = httpx.post("http://localhost:8099/api/chat",
+    r = httpx.post("http://localhost:8099/api/chat", headers=HEADERS,
                    json={"message": message, "session_id": session_id}, timeout=120)
     r.raise_for_status()
     reply = r.json()["reply"]
@@ -116,12 +135,12 @@ print(ask("Show me the latest block", "demo"))
 print(ask("What transactions are in it?", "demo"))   # same session: it knows which block
 ```
 
-JavaScript:
+JavaScript (Node, or a server-side route; see the note below for browsers):
 
 ```js
 const res = await fetch("http://localhost:8099/api/chat", {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { "Content-Type": "application/json", "X-API-Key": process.env.AGENT_API_KEY },
   body: JSON.stringify({ message: "Show me the latest block", session_id: "demo" }),
 });
 const { reply, tool_calls } = await res.json();
@@ -130,14 +149,16 @@ const { reply, tool_calls } = await res.json();
 Use a generous client timeout (60–120 s). One message can trigger several Gridscan calls and up to
 6 Claude calls.
 
+A browser page on another site can only call the agent if that site's origin is listed in
+`AGENT_CORS_ORIGINS`. Even then, the key would be visible to anyone using that page. For a public
+web app, call the agent from your app's backend instead, and keep the key there.
+
 ### Before exposing it
 
-The bundled server is meant for testing. It has **no authentication**, allows any origin (CORS
-`*`), and lets anyone list and read every session. Don't put it directly on the internet. Either:
-
-- keep it on `127.0.0.1` or a private network, behind a gateway or reverse proxy that does auth and
-  rate limiting; or
-- use option B and expose only your own authenticated route.
+- Set `AGENT_API_KEY` and serve it over HTTPS (see [Securing the server](BUILD_AND_RUN.md#securing-the-server)).
+- The key is shared: anyone holding it can list and read every session, and there's no per-user
+  rate limit. If your users shouldn't share one key, use option B and expose only your own
+  authenticated route, with the agent's server kept private.
 
 ---
 
