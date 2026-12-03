@@ -1,108 +1,85 @@
-# BitBot Pro
+# Gridscan API Agent
 
-Multi-tenant AI bot SaaS platform — connect Discord, Telegram, Zendesk, and Web channels to AI-powered knowledge assistants.
+A chat agent that answers questions about the **Cardano blockchain** using live data from the
+[Gridscan API](https://ada.api.gridscan.io). Ask it "show me the latest block" or "what has
+`stake1…` been delegated to?" and it works out which Gridscan endpoints to call, calls them, and
+answers from the real JSON. It never makes up on-chain data.
 
-## Architecture
+It is a Python package (`gridscan_agent`) that you can:
+
+- **run on its own**, as a small web server with a chat UI and a JSON API, or as a terminal chat;
+- **call over HTTP** from any other service (`POST /api/chat`);
+- **embed** in your own Python app or API with three lines of code.
+
+## How it works
 
 ```
-Frontend (React 19, ShadCN, TailwindCSS)   →   Backend (FastAPI, Python 3.11+)   →   MongoDB
-     Port 3000                                        Port 8001
+ user message ──► GridscanAgent.chat(session_id, message)
+                    │
+                    ├─ 1. On first use, fetch Gridscan's OpenAPI spec and turn every
+                    │     endpoint (89 today) into a tool the model can call
+                    ├─ 2. Send the conversation + tools to Claude (via litellm)
+                    ├─ 3. Claude picks endpoint(s); the agent calls Gridscan over HTTP
+                    │     (rate-limited, every call logged)
+                    ├─ 4. Results go back to Claude with UTC dates and token amounts
+                    │     already converted, so it doesn't have to guess them
+                    ├─ 5. Repeat 2–4 up to 5 rounds, then return the final answer
+                    └─ 6. Remember the addresses, hashes and pool IDs seen, so
+                          "show me that transaction" works in the next message
 ```
 
-### V2 Multi-Tenant Data Model
-```
-Organisation
-├── Members (user roles: owner, admin, member)
-├── Connected Accounts (reusable provider identities)
-│   ├── Discord Bot identity (encrypted credentials)
-│   ├── Telegram Bot identity
-│   └── Zendesk OAuth account
-└── Bots (AI assistants)
-    ├── Bot Settings (persona, KB, LLM config)
-    └── Connections (routes to channel destinations)
-        ├── Discord → Server / #channel (auto_reply | agent_assist)
-        ├── Telegram → Group / Chat (auto_reply)
-        └── Zendesk → Ticket group (internal_note | auto_reply)
-```
+Main features:
 
-## Quick Start (Self-Hosted)
+- **All Gridscan endpoints as tools**: accounts, addresses, pools, epochs, transactions, assets,
+  blocks, metadata, governance and network. They're loaded from the live OpenAPI spec, so new
+  endpoints appear automatically.
+- **`/raw <question>`** returns the complete, untouched API JSON instead of a summary.
+- **`/tools`** lists every available endpoint.
+- **Session memory**: full identifiers are remembered per session. Shortened ones
+  (`43ab5bc9…7d6192b`, "the tx ending 92b") are resolved to the full value, never guessed.
+- **Ready-made values**: Unix times get a `*_utc` date beside them, and token quantities get a
+  `quantity_display` with the correct decimals.
+- **Audit log and analytics** for every Gridscan call (endpoint, status, latency).
 
-### Prerequisites
-- Python 3.11+
-- Node.js 18+
-- MongoDB 6+ (local or Atlas)
-- Anthropic or OpenAI API key
+## Quick start
 
-### Backend
 ```bash
-cd backend
-cp .env.example .env    # Edit with your credentials
-pip install -r requirements.txt
-uvicorn server:app --host 0.0.0.0 --port 8001
+git clone https://github.com/ntfreem/gridscan-api-agent.git
+cd gridscan-api-agent
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r gridscan-agent-export/requirements.txt
+
+export ANTHROPIC_API_KEY=sk-ant-...        # required
+export GRIDSCAN_API_KEY=your-gridscan-key  # required; see the build guide for a free key
+
+uvicorn gridscan_agent.test_server:app --port 8099
+# open http://localhost:8099
 ```
 
-### Frontend
-```bash
-cd frontend
-cp .env.example .env    # Set REACT_APP_BACKEND_URL
-yarn install
-yarn start
-```
+## Guides
 
-### Reverse Proxy (Nginx example)
-```nginx
-location /api/ {
-    proxy_pass http://localhost:8001;
-}
-location / {
-    proxy_pass http://localhost:3000;
-}
-```
-
-## Documentation
-
-| Document | Description |
+| Guide | What it covers |
 |---|---|
-| [API Inventory](docs/self-hosting-readiness/API_INVENTORY.md) | 190+ endpoints with auth, schemas, and frontend mapping |
-| [OpenAPI Spec](docs/self-hosting-readiness/openapi.json) | Machine-readable OpenAPI 3.1 specification |
-| [Frontend-Backend Map](docs/self-hosting-readiness/FRONTEND_BACKEND_MAP.md) | Every frontend API call mapped to its backend endpoint |
-| [Environment Variables](docs/self-hosting-readiness/ENVIRONMENT_VARIABLES.md) | All env vars with self-hosting notes |
-| [Emergent Dependencies](docs/self-hosting-readiness/EMERGENT_DEPENDENCIES.md) | Platform-specific code with replacement strategies |
-| [Channel Integrations](docs/self-hosting-readiness/CHANNEL_INTEGRATIONS.md) | Unified AI pipeline audit across all channels |
-| [Migration Readiness](docs/self-hosting-readiness/MIGRATION_READINESS.md) | Overall readiness assessment and migration plan |
+| [Build and run](docs/gridscan-agent/BUILD_AND_RUN.md) | Install, configure, run the web server or CLI, run the tests, troubleshooting |
+| [API integration](docs/gridscan-agent/API_INTEGRATION.md) | Call the agent over HTTP, embed it in your own API, or point it at a different OpenAPI API |
 
-## Environment Variables
+## Repository layout
 
-### Required
-| Variable | Description |
+| Path | What it is |
 |---|---|
-| `MONGO_URL` | MongoDB connection string |
-| `DB_NAME` | Database name |
-| `JWT_SECRET` | JWT signing secret |
-| `ENCRYPTION_KEY` | Fernet key for credential encryption |
-| `CORS_ORIGINS` | Comma-separated frontend origins |
+| `gridscan_agent/` | **The agent package**: the code to change |
+| `gridscan-agent-export/` | A standalone copy of the package, for publishing on its own. It must currently be kept identical to `gridscan_agent/` by hand. |
+| `tests/` | Tests for the agent (`python -m pytest tests`) |
+| `backend/`, `frontend/` | **BitBot Pro**, the multi-tenant bot platform this agent was built inside. See [docs/BITBOT_PRO.md](docs/BITBOT_PRO.md). |
+| `docs/` | These guides, plus BitBot Pro self-hosting docs |
+| `memory/`, `test_reports/`, `.emergent/`, `deployer-agent-docs/` | Files generated by the Emergent build platform; the agent doesn't use them |
 
-### LLM (at least one required)
-| Variable | Description |
-|---|---|
-| `CLAUDE_API_KEY` | Anthropic API key |
+## Status
 
-### Optional Channels
-| Variable | Description |
-|---|---|
-| `DISCORD_CLIENT_ID` | Discord Developer Portal |
-| `DISCORD_CLIENT_SECRET` | Discord Developer Portal |
-| `DISCORD_BOT_TOKEN` | Discord Bot token |
-| `RESEND_API_KEY` | Email service for verification/reset |
-
-## Tech Stack
-
-- **Frontend**: React 19, React Router 7, ShadCN/Radix UI, Recharts, Tailwind CSS
-- **Backend**: FastAPI, Motor (async MongoDB), Pydantic, discord.py, python-telegram-bot
-- **Database**: MongoDB (Atlas or self-hosted)
-- **LLM**: Claude (Anthropic), GPT (OpenAI) — configurable per-bot
-- **Channels**: Discord, Telegram, Zendesk, Web Chat, External API
+This is a working prototype. Before running it anywhere public, read
+[Known issues](docs/gridscan-agent/BUILD_AND_RUN.md#known-issues), in particular: the bundled
+server has **no authentication**, and it handles one model call at a time.
 
 ## License
 
-Proprietary. All rights reserved.
+The agent package is MIT licensed (`gridscan-agent-export/LICENSE`). BitBot Pro code is proprietary.
