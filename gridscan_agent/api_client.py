@@ -8,8 +8,10 @@ import time
 import json
 import asyncio
 import logging
+import re
 from collections import deque
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -82,8 +84,6 @@ class GridscanAPIClient:
                 "duration_ms": int,
             }
         """
-        await self.rate_limiter.acquire()
-
         path_template = tool_def["_path"]
         method = tool_def["_method"]
         params_map = tool_def["_params_map"]
@@ -101,11 +101,24 @@ class GridscanAPIClient:
                 continue
 
             if meta["in"] == "path":
-                path = path.replace(f"{{{arg_name}}}", str(arg_value))
+                text = str(arg_value)
+                if text in ("", ".", ".."):
+                    # HTTP clients resolve "." and ".." segments even when encoded, so these would
+                    # call a different endpoint.
+                    return self._rejected(tool_def, f"Invalid value for path parameter '{arg_name}': {text!r}")
+                # Encode the value as a single path segment: a "/", "?" or "#" in it must not change
+                # which endpoint is called ("../signup" used to reach /api/signup).
+                path = path.replace(f"{{{arg_name}}}", quote(text, safe=""))
             elif meta["in"] == "query":
                 query_params[arg_name] = arg_value
             elif meta["in"] == "body":
                 body_data[arg_name] = arg_value
+
+        missing = re.findall(r"\{([^{}]+)\}", path)
+        if missing:
+            return self._rejected(tool_def, "Missing required path parameter(s): " + ", ".join(missing))
+
+        await self.rate_limiter.acquire()
 
         url = f"{self.base_url}{path}"
         headers = {"Accept": "application/json"}
@@ -178,6 +191,14 @@ class GridscanAPIClient:
         logger.info(f"API call: {result['endpoint']} → {result['status_code']} ({duration_ms}ms)")
 
         return result
+
+    @staticmethod
+    def _rejected(tool_def: dict, message: str) -> dict:
+        """A call refused before it was sent: not made, so not logged or counted."""
+        endpoint = f"{tool_def['_method']} {tool_def['_path']}"
+        logger.info(f"API call refused: {endpoint}: {message}")
+        return {"success": False, "status_code": 0, "data": message, "endpoint": endpoint,
+                "url": "", "duration_ms": 0}
 
     def _count(self, c: dict):
         """Add one call to the running analytics totals."""
