@@ -96,11 +96,11 @@ Errors:
 |---|---|
 | `GET /api/health` | `{"status": "ok", "tools_loaded": 89, "initialized": true}` (tools load on the first chat) |
 | `GET /api/tools` | `{"count": 89, "tools": ["account_summary_...", ...]}` |
-| `GET /api/sessions` | `{"sessions": ["user-42", ...]}` |
+| `GET /api/sessions` | `{"sessions": ["user-42", ...]}`: sessions active within the last hour |
 | `GET /api/sessions/{id}/memory` | Identifiers the session remembers (addresses, tx hashes, pool IDs, last entity) |
 | `DELETE /api/sessions/{id}` | Clears a session's history and memory |
 | `GET /api/log` | The last 100 Gridscan calls |
-| `GET /api/analytics` | Calls, errors and latency per endpoint |
+| `GET /api/analytics` | Calls, errors and latency per endpoint, since the server started |
 
 Interactive docs for all of these are at `http://localhost:8099/docs`.
 
@@ -220,8 +220,10 @@ Things to know:
   sending two messages for the *same* session at the same time: their history would interleave.
   If you run several worker processes, each has its own sessions, so route a session to one
   worker (sticky sessions) or keep one process.
-- **Memory is in-process:** sessions are lost on restart and never expire on their own. Call
-  `agent._context.cleanup_stale(max_age_seconds=3600)` periodically if the process runs for a long time.
+- **Memory is in-process and bounded:** sessions are lost on restart. A session idle for an hour
+  is forgotten, and at most 1,000 are kept (the least recently active go first). The API call log
+  keeps the latest 10,000 calls; analytics still count every call. All three limits are
+  `AgentConfig` settings (below).
 - **Keys:** use only the keyword arguments shown, or `AgentConfig`. If `anthropic_api_key` is empty,
   the agent falls back to the `ANTHROPIC_API_KEY` environment variable.
 
@@ -242,6 +244,9 @@ agent = GridscanAgent(config=AgentConfig(
     request_timeout=30,                   # seconds per Gridscan call
     max_context_messages=20,              # history kept per session
     max_tool_calls_per_turn=5,            # tool rounds per message
+    session_ttl_seconds=3600,             # forget a session idle this long (0 = never)
+    max_sessions=1000,                    # sessions kept; least recently active dropped first (0 = no limit)
+    max_call_log_entries=10_000,          # recent Gridscan calls kept for the log
     excluded_endpoints=["public_signup_api_signup_post"],
     included_tags=None,                   # e.g. ["Cardano » Accounts"] to limit the tools
     system_prompt="",                     # empty = the built-in Cardano prompt

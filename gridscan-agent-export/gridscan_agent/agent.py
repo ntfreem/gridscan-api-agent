@@ -20,7 +20,7 @@ import litellm
 from gridscan_agent.config import AgentConfig
 from gridscan_agent.spec_loader import load_openapi_spec, build_tool_definitions
 from gridscan_agent.api_client import GridscanAPIClient
-from gridscan_agent.context import ConversationContext
+from gridscan_agent.context import ConversationContext, SessionMemory
 
 logger = logging.getLogger("gridscan_agent")
 
@@ -78,8 +78,13 @@ class GridscanAgent:
             api_key=self.config.gridscan_api_key,
             timeout=self.config.request_timeout,
             max_per_minute=self.config.max_requests_per_minute,
+            max_log_entries=self.config.max_call_log_entries,
         )
-        self._context = ConversationContext(max_messages=self.config.max_context_messages)
+        self._context = ConversationContext(
+            max_messages=self.config.max_context_messages,
+            session_ttl_seconds=self.config.session_ttl_seconds,
+            max_sessions=self.config.max_sessions,
+        )
         self._tools: list[dict] = []
         self._tools_openai_format: list[dict] = []  # OpenAI function-calling format (works cross-provider via litellm)
         self._tools_anthropic_format: list[dict] = []  # Native Anthropic format
@@ -527,7 +532,9 @@ class GridscanAgent:
         return "emergent/litellm" if self._use_emergent else "anthropic"
 
     def get_session_memory(self, session_id: str) -> dict:
-        mem = self._context.get_memory(session_id)
+        # Looking at a session that doesn't exist mustn't create it (that would let anyone fill
+        # memory with sessions just by asking about them).
+        mem = self._context.get_memory(session_id) if self._context.has_session(session_id) else SessionMemory()
         return {
             "stake_addresses": mem.stake_addresses,
             "payment_addresses": mem.payment_addresses,
