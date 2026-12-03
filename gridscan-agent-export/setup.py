@@ -33,7 +33,7 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "gridscan-agent-cli=gridscan_agent.test_cli:main",
+            "gridscan-agent-cli=gridscan_agent.test_cli:cli",
         ],
     },
     classifiers=[
