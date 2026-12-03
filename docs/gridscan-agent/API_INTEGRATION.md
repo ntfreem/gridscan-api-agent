@@ -196,7 +196,7 @@ Other methods on `GridscanAgent`:
 Things to know:
 
 - **Concurrency:** each `chat()` currently blocks the event loop while waiting for Claude (known
-  issue 2 in [Build and run](BUILD_AND_RUN.md#known-issues)). Under load, run several worker
+  issue 1 in [Build and run](BUILD_AND_RUN.md#known-issues)). Under load, run several worker
   processes; note that each process then has its own sessions.
 - **Memory is in-process:** sessions are lost on restart and never expire on their own. Call
   `agent._context.cleanup_stale(max_age_seconds=3600)` periodically if the process runs for a long time.

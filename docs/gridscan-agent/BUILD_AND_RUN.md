@@ -32,11 +32,18 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r gridscan-agent-export/requirements.txt
 ```
 
-> Use `gridscan-agent-export/requirements.txt`, not `gridscan_agent/requirements.txt`: the latter
-> is missing `litellm`, so the package fails on import. `pip install ./gridscan-agent-export`
-> doesn't work yet either (its `pyproject.toml` names a build backend that doesn't exist). Until
-> those are fixed, run from the repository root as shown here, so Python finds `gridscan_agent/`
-> directly. See [Known issues](#known-issues).
+This installs the dependencies only. Run the commands below from the repository root, so Python
+finds `gridscan_agent/` directly. That's the way to work on the code.
+
+**Or install it as a package**, to use the agent from another project or from any folder:
+
+```bash
+pip install ./gridscan-agent-export     # from a clone of this repo
+gridscan-agent-cli --help               # the terminal chat, installed as a command
+```
+
+This installs the copy in `gridscan-agent-export/`. `gridscan_agent/setup.py` can't be used to
+install: it sits inside the package folder, so it finds no package.
 
 ## 3. Configure
 
@@ -92,15 +99,13 @@ curl -s -X POST localhost:8099/api/chat \
 ## 5. Or run the terminal chat
 
 ```bash
-python -m gridscan_agent.test_cli
+python -m gridscan_agent.test_cli       # or gridscan-agent-cli, if installed as a package
 # options: --model, --session, --base-url, --anthropic-key, --gridscan-key
 ```
 
 At the `You >` prompt, type a question, or one of these commands: `tools` (list endpoints),
-`memory` (what the session remembers), `clear` (reset the session), `quit`. The `/raw <question>`
-and `/tools` chat commands work here too.
-
-> Avoid the `log` command for now: it crashes the CLI (see [Known issues](#known-issues)).
+`memory` (what the session remembers), `log` (the last 10 Gridscan calls), `clear` (reset the
+session), `quit`. The `/raw <question>` and `/tools` chat commands work here too.
 
 ## 6. Run the tests
 
@@ -109,15 +114,14 @@ pip install pytest
 python -m pytest tests
 ```
 
-The tests use a fake API and a fake model, so they need no keys or network. There are 23, and
-all pass on `main`.
+The tests use a fake API and a fake model, so they need no keys or network.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| `ModuleNotFoundError: No module named 'litellm'` | Installed from the wrong requirements file. Run `pip install litellm`, or use the command in step 2. |
-| `ModuleNotFoundError: No module named 'gridscan_agent'` | Not running from the repository root. `cd` there first. |
+| `ModuleNotFoundError: No module named 'gridscan_agent'` | Not running from the repository root. `cd` there first, or install the package (step 2). |
+| `ModuleNotFoundError` for another module | The virtualenv isn't active, or dependencies weren't installed. Activate it and repeat step 2. |
 | Reply text starts with `LLM error: … Missing Anthropic API Key` | `ANTHROPIC_API_KEY` isn't set in the shell that started the server. The HTTP status is still `200`. |
 | Replies say the API returned `401` | `GRIDSCAN_API_KEY` is missing, wrong or expired (free keys last 30 days). |
 | `address already in use` | Something else is on port 8099. Pick another with `--port`. |
@@ -128,14 +132,9 @@ all pass on `main`.
 
 These are documented here so nobody is surprised. Fixes will follow in separate PRs.
 
-1. **Packaging:** `gridscan_agent/requirements.txt` and `gridscan_agent/setup.py` omit `litellm`.
-   `gridscan-agent-export/pyproject.toml` has an invalid build backend. The
-   `gridscan-agent-cli` console script points at an `async` function, so it wouldn't run even
-   once installed.
-2. **The server handles one model call at a time.** The model call (`litellm.completion`) is
+1. **The server handles one model call at a time.** The model call (`litellm.completion`) is
    synchronous inside `async chat()`, so the whole server waits on each one.
-3. **The bundled server has no authentication**, and its CORS setting allows any origin.
-4. **CLI `log` command crashes**: it reads `status_code`, but log entries use `status`.
-5. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
-6. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
-   must be edited together.
+2. **The bundled server has no authentication**, and its CORS setting allows any origin.
+3. **Sessions and the call log live in memory.** They grow without limit and are lost on restart.
+4. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
+   must be edited together. Only the export copy can be installed with pip.
