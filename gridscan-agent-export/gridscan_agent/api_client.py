@@ -152,8 +152,10 @@ class GridscanAPIClient:
             }
 
             # Rate limit headers
-            rl_remaining = resp.headers.get("X-RateLimit-Remaining")
-            if rl_remaining is not None:
+            # Only a plain integer: anything else used to raise here and turn a good response
+            # into "Request failed".
+            rl_remaining = (resp.headers.get("X-RateLimit-Remaining") or "").strip()
+            if rl_remaining.isdigit():
                 result["rate_limit_remaining"] = int(rl_remaining)
 
         except httpx.TimeoutException:
@@ -224,11 +226,9 @@ class GridscanAPIClient:
         """The most recent calls (up to max_log_entries), oldest first, for auditing."""
         return list(self._call_log)
 
-    def get_analytics(self) -> dict:
-        """Analytics for every call since start-up: usage by endpoint, error rates, latency stats."""
-        if not self._total_calls:
-            return {"total_calls": 0, "endpoints": {}, "errors": 0, "avg_duration_ms": 0}
-
+    def get_analytics(self, total_endpoints: int = 0) -> dict:
+        """Analytics for every call since start-up: usage by endpoint, error rates, latency stats.
+        ``total_endpoints`` is how many endpoints are available as tools, for coverage."""
         total = self._total_calls
         errors = self._total_errors
         total_duration = self._total_ms
@@ -253,8 +253,8 @@ class GridscanAPIClient:
             "error_rate": round(errors / total * 100, 1) if total else 0,
             "avg_duration_ms": round(total_duration / total) if total else 0,
             "unique_endpoints_used": len(ep_stats),
-            "total_endpoints_available": 89,
-            "coverage_pct": round(len(ep_stats) / 89 * 100, 1),
+            "total_endpoints_available": total_endpoints,
+            "coverage_pct": round(len(ep_stats) / total_endpoints * 100, 1) if total_endpoints else 0,
             "endpoints": endpoints,
         }
 
