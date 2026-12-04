@@ -42,6 +42,5 @@ def test_log_command_shows_api_calls(monkeypatch, capsys):
 
 def test_console_script_entry_point_is_sync():
     assert not inspect.iscoroutinefunction(test_cli.cli)
-    for setup in ("gridscan_agent/setup.py", "gridscan-agent-export/setup.py"):
-        with open(os.path.join(ROOT, setup)) as f:
-            assert '"gridscan-agent-cli=gridscan_agent.test_cli:cli"' in f.read(), setup
+    with open(os.path.join(ROOT, "setup.py")) as f:
+        assert '"gridscan-agent-cli=gridscan_agent.test_cli:cli"' in f.read()
