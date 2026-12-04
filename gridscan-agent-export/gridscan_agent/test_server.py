@@ -491,7 +491,7 @@ async function loadAnalytics() {
     renderStats(data);
     renderTable(data);
     document.getElementById('subtitle').textContent =
-      data.total_calls + ' total calls across ' + data.unique_endpoints_used + ' of 89 endpoints';
+      data.total_calls + ' total calls across ' + data.unique_endpoints_used + ' of ' + data.total_endpoints_available + ' endpoints';
   } catch(e) {
     document.getElementById('subtitle').textContent = 'Error loading analytics';
   }

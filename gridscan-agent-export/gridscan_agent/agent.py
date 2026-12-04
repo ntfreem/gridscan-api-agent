@@ -525,7 +525,7 @@ class GridscanAgent:
     @property
     def api_analytics(self) -> dict:
         """Get aggregated analytics across all API calls."""
-        return self._api.get_analytics()
+        return self._api.get_analytics(total_endpoints=len(self._tools))
 
     @property
     def backend_type(self) -> str:
@@ -540,6 +540,7 @@ class GridscanAgent:
             "payment_addresses": mem.payment_addresses,
             "pool_ids": mem.pool_ids,
             "tx_hashes": mem.tx_hashes,
+            "block_hashes": mem.block_hashes,
             "drep_ids": mem.drep_ids,
             "asset_units": mem.asset_units,
             "epochs": mem.epochs,
