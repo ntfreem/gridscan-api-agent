@@ -75,10 +75,17 @@ _LIST_FOR = {
     "pool_id": "pool_ids",
     "drep_id": "drep_ids",
     "tx_hash": "tx_hashes",
+    "block_hash": "block_hashes",
     "asset_unit": "asset_units",
     "epoch": "epochs",
     "block_number": "block_numbers",
 }
+
+# "block 9cda…", "block hash: `9cda…`": the word "block" shortly before a 64-hex hash.
+_BLOCK_BEFORE = re.compile(r'\bblocks?\b(?:\s+hash(?:es)?)?\W{0,4}$', re.IGNORECASE)
+
+# API result fields that hold a block hash.
+_BLOCK_FIELDS = {"block", "block_hash", "previous_block", "next_block"}
 
 _SHORTENED = re.compile(r'(?<![a-z0-9_])([a-z0-9_]{4,})(\.{2,}|\u2026)([a-z0-9]{3,})(?![a-z0-9])')
 
@@ -91,6 +98,7 @@ class SessionMemory:
     pool_ids: list[str] = field(default_factory=list)
     drep_ids: list[str] = field(default_factory=list)
     tx_hashes: list[str] = field(default_factory=list)
+    block_hashes: list[str] = field(default_factory=list)
     asset_units: list[str] = field(default_factory=list)
     epochs: list[int] = field(default_factory=list)
     block_numbers: list[int] = field(default_factory=list)
@@ -124,12 +132,25 @@ class SessionMemory:
         self.seen.insert(0, (value, kind, label))
         del self.seen[SEEN_LIMIT:]
 
+    def seen_as_block_hash(self, value: str) -> bool:
+        """Whether an API result showed this value as a block hash: a block field, or the "hash"
+        of a block endpoint's result (not its transaction lists)."""
+        for v, _kind, label in self.seen:
+            if v != value:
+                continue
+            field, _, tool = label.partition(" from ")
+            if field in _BLOCK_FIELDS:
+                return True
+            if field == "hash" and "_api_blocks" in tool and "txs" not in tool:
+                return True
+        return False
+
     def known_values(self) -> list[tuple[str, str, str]]:
         """Every full identifier this session knows: (value, kind, where it came from)."""
         out, have = [], set()
         for kind, values in (("stake_address", self.stake_addresses), ("payment_address", self.payment_addresses),
                              ("pool_id", self.pool_ids), ("drep_id", self.drep_ids), ("tx_hash", self.tx_hashes),
-                             ("asset_unit", self.asset_units)):
+                             ("block_hash", self.block_hashes), ("asset_unit", self.asset_units)):
             for v in values:
                 if v not in have:
                     have.add(v); out.append((v, kind, "conversation"))
@@ -151,6 +172,8 @@ class SessionMemory:
             parts.append(f"Remembered pool IDs: {', '.join(self.pool_ids[:5])}")
         if self.tx_hashes:
             parts.append(f"Remembered tx hashes: {', '.join(self.tx_hashes[:10])}")
+        if self.block_hashes:
+            parts.append(f"Remembered block hashes: {', '.join(self.block_hashes[:5])}")
         if self.drep_ids:
             parts.append(f"Remembered DRep IDs: {', '.join(self.drep_ids[:5])}")
         if self.asset_units:
@@ -214,8 +237,12 @@ class ConversationContext:
         session = self._sessions.get(session_id)
         return session is not None and not self._expired(session, time.time())
 
-    def _extract_identifiers(self, text: str, session_id: str, set_last: bool = True):
-        """Scan text for Cardano identifiers and add them to session memory."""
+    def _extract_identifiers(self, text: str, session_id: str, set_last: bool = True,
+                             hash_kind: str | None = None):
+        """Scan text for Cardano identifiers and add them to session memory.
+
+        Block and transaction hashes look the same (64 hex). ``hash_kind`` says which one a hash
+        is when the caller knows; otherwise a hash just after the word "block" is a block hash."""
         self._ensure_session(session_id)
         memory = self._sessions[session_id]["memory"]
         add = memory.add
@@ -236,7 +263,9 @@ class ConversationContext:
             # Distinguish tx hashes from asset policy IDs (both 64 hex)
             # Policy IDs are part of asset units (longer), tx hashes stand alone
             if len(val) == 64:
-                add("tx_hash", val)
+                kind = hash_kind or ("block_hash" if memory.seen_as_block_hash(val)
+                                     or _BLOCK_BEFORE.search(text[:match.start()]) else "tx_hash")
+                add(kind, val)
         for match in PATTERNS["epoch"].finditer(text):
             add("epoch", int(match.group(1)))
         for match in PATTERNS["block_number"].finditer(text):
@@ -266,9 +295,11 @@ class ConversationContext:
         # Insert in reverse so the first item of a list ends up most recent (lists are newest first).
         for value, kind, label in reversed(found):
             memory.remember_seen(value, kind, label)
-        for v in (arguments or {}).values():
+        for name, v in (arguments or {}).items():
             if isinstance(v, str):
-                self._extract_identifiers(v, session_id)
+                # Gridscan's block endpoints take "hash_or_number"; tx endpoints "hash"/"tx_hash".
+                self._extract_identifiers(v, session_id,
+                                          hash_kind="block_hash" if name == "hash_or_number" else "tx_hash")
 
     def resolve_partial_references(self, session_id: str, text: str) -> list[dict]:
         """Match partial identifiers in a message ("the tx ending 92b", "43ab5bc9...7d6192b")

@@ -48,8 +48,8 @@ class AgentConfig:
 
 
 SYSTEM_PROMPT = """You are a Cardano blockchain data assistant powered by the Gridscan API.
-You have access to 90 real-time API endpoints covering accounts, addresses, pools, epochs,
-transactions, assets, blocks, metadata, governance, and network data on Cardano mainnet.
+You have the Gridscan API's real-time endpoints as tools, covering accounts, addresses, pools,
+epochs, transactions, assets, blocks, metadata, governance, and network data on Cardano mainnet.
 
 RULES:
 1. ALWAYS use the provided tools to fetch real data. NEVER make up blockchain data.

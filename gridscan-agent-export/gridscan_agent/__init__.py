@@ -1,7 +1,7 @@
 # gridscan_agent — Cardano API Agent Module
 #
 # A standalone, pip-installable module that gives an AI model
-# (Anthropic Claude) tool-calling access to all 90 Gridscan / Cardano
+# (Anthropic Claude) tool-calling access to every Gridscan / Cardano
 # API endpoints.  The model picks which endpoint(s) to call, gets raw
 # JSON back, and answers the user using real data.
 #
