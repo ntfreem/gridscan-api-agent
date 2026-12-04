@@ -17,7 +17,7 @@ setup(
     long_description_content_type="text/markdown",
     author="BitBot Pro",
     url="https://github.com/bitbotpro/gridscan-agent",
-    packages=find_packages(),
+    packages=find_packages(include=["gridscan_agent", "gridscan_agent.*"]),  # not tests/
     python_requires=">=3.10",
     install_requires=[
         "anthropic>=0.40.0",
