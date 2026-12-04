@@ -97,7 +97,7 @@ Errors:
 | `GET /api/health` | `{"status": "ok", "tools_loaded": 89, "initialized": true}` (tools load on the first chat) |
 | `GET /api/tools` | `{"count": 89, "tools": ["account_summary_...", ...]}` |
 | `GET /api/sessions` | `{"sessions": ["user-42", ...]}`: sessions active within the last hour |
-| `GET /api/sessions/{id}/memory` | Identifiers the session remembers (addresses, tx hashes, pool IDs, last entity) |
+| `GET /api/sessions/{id}/memory` | Identifiers the session remembers (addresses, tx and block hashes, pool IDs, last entity) |
 | `DELETE /api/sessions/{id}` | Clears a session's history and memory |
 | `GET /api/log` | The last 100 Gridscan calls |
 | `GET /api/analytics` | Calls, errors and latency per endpoint, since the server started |
