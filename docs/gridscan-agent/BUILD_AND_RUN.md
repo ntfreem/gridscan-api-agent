@@ -1,7 +1,12 @@
 # Build and run the Gridscan agent
 
 This guide gets the agent running locally: as a web server with a chat UI and JSON API, or as a
-terminal chat. It also covers running the tests. Every command runs from the **repository root**.
+terminal chat. It also covers running the tests. The agent lives in the `gridscan-agent-export/`
+folder of the repository, and **every command runs from that folder**:
+
+```bash
+cd gridscan-api-agent/gridscan-agent-export
+```
 
 ## 1. Prerequisites
 
@@ -29,21 +34,18 @@ The key arrives by email. The agent sends it to Gridscan as the `x-project-id` h
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r gridscan-agent-export/requirements.txt
+pip install -r requirements.txt
 ```
 
-This installs the dependencies only. Run the commands below from the repository root, so Python
-finds `gridscan_agent/` directly. That's the way to work on the code.
+This installs the dependencies only. Run the commands below from this folder, so Python finds
+`gridscan_agent/` directly. That's the way to work on the code.
 
 **Or install it as a package**, to use the agent from another project or from any folder:
 
 ```bash
-pip install ./gridscan-agent-export     # from a clone of this repo
+pip install .                           # or: pip install /path/to/gridscan-agent-export
 gridscan-agent-cli --help               # the terminal chat, installed as a command
 ```
-
-This installs the copy in `gridscan-agent-export/`. `gridscan_agent/setup.py` can't be used to
-install: it sits inside the package folder, so it finds no package.
 
 ## 3. Configure
 
@@ -141,7 +143,7 @@ The tests use a fake API and a fake model, so they need no keys or network.
 
 | Symptom | Cause and fix |
 |---|---|
-| `ModuleNotFoundError: No module named 'gridscan_agent'` | Not running from the repository root. `cd` there first, or install the package (step 2). |
+| `ModuleNotFoundError: No module named 'gridscan_agent'` | Not running from `gridscan-agent-export/`. `cd` there first, or install the package (step 2). |
 | `ModuleNotFoundError` for another module | The virtualenv isn't active, or dependencies weren't installed. Activate it and repeat step 2. |
 | Reply text starts with `LLM error: … Missing Anthropic API Key` | `ANTHROPIC_API_KEY` isn't set in the shell that started the server. The HTTP status is still `200`. |
 | Replies say the API returned `401` | `GRIDSCAN_API_KEY` is missing, wrong or expired (free keys last 30 days). |
@@ -151,11 +153,9 @@ The tests use a fake API and a fake model, so they need no keys or network.
 
 ## Known issues
 
-These are documented here so nobody is surprised. Fixes will follow in separate PRs.
+Limits of the current design, so nobody is surprised.
 
 1. **Sessions live in memory.** They're lost on restart, and separate worker processes don't share
    them. (They are bounded: idle sessions are forgotten after an hour, and at most 1,000 are kept.)
 2. **One shared key:** `AGENT_API_KEY` is a single key for everyone, and every key holder can read
    every session. For per-user access, embed the agent in your own API (integration guide, option B).
-3. **Two copies of the package**: `gridscan_agent/` and `gridscan-agent-export/gridscan_agent/`
-   must be edited together. Only the export copy can be installed with pip.
