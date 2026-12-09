@@ -15,6 +15,8 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+import contextvars
+
 import litellm
 
 from gridscan_agent.config import AgentConfig
@@ -32,6 +34,11 @@ def _get_emergent_proxy_url():
         return get_integration_proxy_url()
     except Exception:
         return os.environ.get("INTEGRATION_PROXY_URL", "")
+
+
+# The Anthropic key sent with the current /api/chat request (BridgeBot's API Integrations key), if any.
+# A ContextVar, so concurrent chats never mix keys. Used for that request only; never stored or logged.
+request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar("request_api_key", default="")
 
 
 class GridscanAgent:
@@ -174,7 +181,8 @@ class GridscanAgent:
             "temperature": self.config.temperature,
         }
 
-        if self._use_emergent:
+        request_key = request_api_key.get()
+        if self._use_emergent and not request_key:
             proxy_url = _get_emergent_proxy_url()
             params["model"] = self.config.model
             params["api_key"] = self._emergent_key
@@ -182,7 +190,7 @@ class GridscanAgent:
             params["custom_llm_provider"] = "openai"
         else:
             params["model"] = f"anthropic/{self.config.model}"
-            params["api_key"] = self.config.anthropic_api_key
+            params["api_key"] = request_key or self.config.anthropic_api_key
 
         return params
 
@@ -415,6 +423,7 @@ class GridscanAgent:
                     "tool_calls": tool_calls_made,
                     "session_id": session_id,
                     "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
+                "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
                 }
 
@@ -497,6 +506,7 @@ class GridscanAgent:
                     "tool_calls": tool_calls_made,
                     "session_id": session_id,
                     "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
+                "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
                 }
 
@@ -505,6 +515,7 @@ class GridscanAgent:
             "tool_calls": tool_calls_made,
             "session_id": session_id,
             "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
+            "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
             "raw_json": raw_json_responses,
         }
 
