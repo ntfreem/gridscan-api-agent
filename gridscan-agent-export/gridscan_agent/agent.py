@@ -179,6 +179,9 @@ class GridscanAgent:
             "tool_choice": "auto",
             "max_tokens": self.config.max_tokens,
             "temperature": self.config.temperature,
+            # Newer models (Claude 5.x) accept only the default temperature: litellm drops it for
+            # them instead of failing every chat, and still sends it to models that take it.
+            "drop_params": True,
         }
 
         request_key = request_api_key.get()
