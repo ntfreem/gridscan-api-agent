@@ -27,7 +27,7 @@ import logging
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from gridscan_agent import GridscanAgent, AgentConfig
 
@@ -101,6 +101,9 @@ async def shutdown():
 class ChatRequest(BaseModel):
     message: str
     session_id: str = ""
+    # The caller's Anthropic key for this request (BridgeBot's API Integrations key); else
+    # ANTHROPIC_API_KEY. Used for this request only, never stored or logged.
+    api_key: str | None = Field(default=None, repr=False)
 
 class ChatResponse(BaseModel):
     reply: str
@@ -108,6 +111,8 @@ class ChatResponse(BaseModel):
     session_id: str
     tokens_used: dict
     raw_json: list | None = None
+    model: str | None = None
+    key_source: str | None = None    # "request" (the caller's key) or "operator" (ANTHROPIC_API_KEY)
 
 
 # --- Endpoints ---
@@ -122,12 +127,16 @@ async def chat(req: ChatRequest):
 
     session_id = req.session_id or str(uuid.uuid4())
 
+    from gridscan_agent.agent import request_api_key
+    token = request_api_key.set((req.api_key or "").strip())
     try:
         result = await _agent.chat(session_id, req.message)
         return ChatResponse(**result)
     except Exception as e:
         logger.error(f"Chat error: {e}", exc_info=True)
         raise HTTPException(500, str(e))
+    finally:
+        request_api_key.reset(token)
 
 
 @app.get("/api/tools")

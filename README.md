@@ -8,7 +8,7 @@ answers from the real JSON. It never makes up on-chain data.
 It is a Python package (`gridscan_agent`) that you can:
 
 - **run on its own**, as a small web server with a chat UI and a JSON API, or as a terminal chat;
-- **call over HTTP** from any other service (`POST /api/chat`);
+- **call over HTTP** from any other service (`POST /api/chat`, with `{message, session_id, api_key?}`: an optional `api_key` is the caller's Anthropic key for that request only, held per request and never stored or logged; without it the agent uses `ANTHROPIC_API_KEY`. The reply includes `tokens_used`, `model` and `key_source`);
 - **embed** in your own Python app or API with three lines of code.
 
 ## How it works
