@@ -32,11 +32,13 @@ Before each push: the branch descends from `main` with no merge commits; no Emer
 | 12 | Combined-mode note named "pool delegators" as a loadable tool | Gridscan has no such endpoint; the model invented a tool name | No examples; unknown-tool error tells the model not to guess |
 | 13 | Live tests: batch field `entry_ids`, CIP-1694 | Test errors (API field is `ids`; this KB holds a subset of CIPs) | Corrected |
 
-Defects 9–13 were found by live verification. Each code defect has a regression test in `tests/test_v2_fixes.py` that fails on the code as built.
+Defects 9–13 were found by live verification.
+
+**Knowledge Base unavailable (behaviour specified for production).** The agent's KB instructions now say: say plainly that the KB could not be reached; keep answering the Gridscan parts; general explanations only when labelled as not supported by retrieved documentation; never cite or imply documentation that was not retrieved; no definitive claims about specific technical details (values, formulas, CIP requirements) without a retrieved source; say which part of a combined answer is unavailable. This is a prompt change only (no new behaviour in code). Each code defect has a regression test in `tests/test_v2_fixes.py` that fails on the code as built.
 
 ## 3. Test results
 
-- Offline: **193 passed**, 59 skipped (live tests without credentials). `pytest-asyncio` required (`asyncio_mode = "auto"`).
+- Offline: **194 passed**, 59 skipped (live tests without credentials). `pytest-asyncio` required (`asyncio_mode = "auto"`).
 - Prepared live suites (`test_v2_live_kb_comprehensive.py`, `test_v2_live_integration.py`): **59 / 59 passed** against the live Gridscan API and Knowledge Base, with a `kb.read` key and a short-lived `kb.read`+`kb.internal` key. This covers all 32 approved KB operations, permission tests, and agent end-to-end chats.
 - Gridscan-only mode (no `CARDANO_KB_*` settings): V1 code path, 89 tools, unprefixed tool names, identical to the current production behaviour.
 
@@ -56,20 +58,19 @@ Run against an isolated development instance, API calls capped at 10/minute per 
 | Source attribution | Every KB answer named its source document; none invented URLs; missing documents (e.g. a CIP not in the KB) were reported as missing. |
 | Permission enforcement | Invalid key → 401. `kb.read`: technical notes return an empty list (not an error), which the agent explains. `kb.internal`: the 4 technical notes, titles exact. Neither key returns restricted customer records. |
 | Circuit breaker | With the KB unreachable, the breaker opened after 5 consecutive failures and later KB calls failed fast. |
-| Partial API failure | Gridscan answers continued; a combined question returned the live data and said the documentation part was unavailable. |
+| Partial API failure | Gridscan answers continued; a combined question returned the live data and said the documentation part was unavailable. With the KB-unavailable instructions: 4 / 4 answers labelled background as not from retrieved documentation, cited nothing, declined to state an exact formula or parameter value from memory, and kept Gridscan figures exact. |
 
 ## 5. Client compatibility (BridgeBot)
 
 1. With the KB enabled, `/api/health` `tools_loaded` is 121 (both APIs). A client that describes that number as "Gridscan endpoints" overstates them; the per-API counts are under `apis`.
 2. A client that labels every answer as coming from the Gridscan API mislabels KB answers; `apis_used` in each chat response says which APIs were used.
 
-A backward-compatible client change (prepared separately, not applied) reads `apis.gridscan.tools` when present and builds the source label from `apis_used`, falling back to today's behaviour for a V1 agent. With no KB settings, V2 needs no client change.
+A backward-compatible client change (prepared separately, not applied) uses existing response metadata only. It counts Gridscan endpoints from `apis.gridscan.tools` and mentions the Knowledge Base only when the agent reports one. It attributes sources from the APIs whose calls actually returned data (tool-name prefix, falling back to `apis_used` for answers from earlier lookups). When one API's calls all failed, it tells the bot that those parts are unavailable and that any background given for them is not evidence. A V1 agent, or V2 with no KB settings, gets exactly today's behaviour.
 
 ## 6. Remaining limitations
 
 - The agent makes KB calls with `CARDANO_KB_API_KEY` only: technical notes appear only if that key has `kb.internal`.
 - `/api/health` `apis.*.healthy` is set at start-up; it doesn't reflect an open circuit breaker (the breaker state itself is reported alongside).
-- With the KB unavailable, the agent answers concept questions from the model's general knowledge, clearly labelled as unsourced. Whether it should decline instead is a product decision.
 - Gridscan's epoch `end_time` is the last block's time while an epoch is in progress; one answer called it the "scheduled end". Derived figures the model calculates itself (e.g. an implied saturation point) are labelled as its own but are not verified.
 - The routing classifier adds one model call (about 0.5–2 s) for questions the deterministic patterns don't settle.
 - Multi-API mode changes tool names (`gridscan_` / `cardano_kb_` prefixes) seen by clients in `tool_calls`.

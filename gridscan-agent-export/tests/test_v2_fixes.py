@@ -225,6 +225,16 @@ def test_combined_mode_note_names_no_tool_that_does_not_exist():
     assert LOAD_MORE_TOOLS in prompt and "delegators" not in prompt
 
 
+def test_kb_instructions_cover_an_unavailable_knowledge_base():
+    from gridscan_agent.config import CARDANO_KB_INSTRUCTIONS as ins
+    agent, _ = _v2_agent()
+    prompt = agent._build_system_prompt("s", {"cardano_kb"})
+    assert ins in prompt
+    for phrase in ("could not be reached", "not supported by retrieved documentation",
+                   "Never cite a document title", "avoid definitive claims", "which part is unavailable"):
+        assert phrase in ins
+
+
 # ---- 5. KB without a base URL ----
 
 def test_kb_without_base_url_is_not_registered(monkeypatch):
