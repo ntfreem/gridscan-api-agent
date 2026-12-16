@@ -65,6 +65,7 @@ class CircuitBreaker:
         self._state = self.CLOSED
         self._consecutive_failures = 0
         self._opened_at: float = 0.0
+        self._probe_started: float | None = None  # when the half-open probe went out
         self._lock = asyncio.Lock()
 
     @property
@@ -84,10 +85,16 @@ class CircuitBreaker:
                 elapsed = time.monotonic() - self._opened_at
                 if elapsed >= self.cooldown_seconds:
                     self._state = self.HALF_OPEN
+                    self._probe_started = time.monotonic()
                     logger.info(f"Circuit breaker → HALF_OPEN (cooldown {self.cooldown_seconds}s elapsed)")
                     return True
                 return False
-            # HALF_OPEN: allow exactly one probe
+            # HALF_OPEN: one probe at a time. If a probe never reported back (its task was
+            # cancelled), let another through after a cooldown rather than staying stuck.
+            now = time.monotonic()
+            if self._probe_started is not None and now - self._probe_started < self.cooldown_seconds:
+                return False
+            self._probe_started = now
             return True
 
     async def record_success(self):
@@ -97,6 +104,7 @@ class CircuitBreaker:
                 logger.info(f"Circuit breaker → CLOSED (success after {self._consecutive_failures} failures)")
             self._consecutive_failures = 0
             self._state = self.CLOSED
+            self._probe_started = None
 
     async def record_failure(self):
         """Record a failed call — may trip the breaker."""
@@ -106,6 +114,7 @@ class CircuitBreaker:
                 # Probe failed — reopen
                 self._state = self.OPEN
                 self._opened_at = time.monotonic()
+                self._probe_started = None
                 logger.warning(f"Circuit breaker → OPEN (probe failed, waiting {self.cooldown_seconds}s)")
             elif self._consecutive_failures >= self.threshold:
                 self._state = self.OPEN
@@ -328,13 +337,20 @@ class GridscanAPIClient:
         self._count(entry)
         logger.info(f"API call: {result['endpoint']} → {result['status_code']} ({duration_ms}ms)")
 
-        # Update circuit breaker
-        if result["success"]:
-            await self.circuit_breaker.record_success()
-        else:
+        # Update circuit breaker. Only the API failing counts: no answer (timeout, connection
+        # error), a 5xx, or 429. A 4xx such as 404 is the API answering a bad request (a mistyped
+        # hash): counting it would let a few bad lookups block every session.
+        if self.is_api_failure(result["status_code"]):
             await self.circuit_breaker.record_failure()
+        else:
+            await self.circuit_breaker.record_success()
 
         return result
+
+    @staticmethod
+    def is_api_failure(status_code: int) -> bool:
+        """Whether a response means the API itself is failing (for the circuit breaker)."""
+        return status_code == 0 or status_code >= 500 or status_code == 429
 
     @staticmethod
     def _rejected(tool_def: dict, message: str) -> dict:

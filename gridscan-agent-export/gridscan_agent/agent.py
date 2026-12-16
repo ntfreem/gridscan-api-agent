@@ -49,6 +49,26 @@ _FOLLOW_UP_PATTERNS = re.compile(
 )
 
 
+# A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
+LOAD_MORE_TOOLS = "load_more_tools"
+
+
+def _load_more_tools_def(api_ids) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": LOAD_MORE_TOOLS,
+            "description": ("Load every tool of one API when the operation you need is not in your current "
+                            "tool list. Makes no API call; the tools are available on your next step."),
+            "parameters": {
+                "type": "object",
+                "properties": {"api": {"type": "string", "enum": sorted(api_ids)}},
+                "required": ["api"],
+            },
+        },
+    }
+
+
 def _is_follow_up(message: str) -> bool:
     """Detect whether a message is a conversational follow-up to previous context."""
     return bool(_FOLLOW_UP_PATTERNS.search(message.strip()))
@@ -145,7 +165,9 @@ class GridscanAgent:
         try:
             summary = await self._registry.initialize()
             total_tools = sum(e["tools_loaded"] for e in summary.values())
-            if total_tools > 0 and len(summary) > 1:
+            # Multi-API mode only when at least two APIs really loaded tools: an API that failed to
+            # load would otherwise be routed to with no tools to call.
+            if sum(1 for e in summary.values() if e["tools_loaded"] > 0) > 1:
                 # Multi-API mode active
                 self._v2_mode = True
                 self._tools = self._registry.all_tools
@@ -207,10 +229,9 @@ class GridscanAgent:
             if priority_mode:
                 base += (
                     "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
-                    "from both Gridscan and the Cardano Knowledge Base. If the specific operation you need "
-                    "is not in the current tool list, describe what you're looking for in your response "
-                    "and additional tools will be made available. For example, if you need batch operations, "
-                    "code search, vector space information, or pool delegator lists, just mention the need."
+                    f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
+                    f"the list (for example pool delegators, batch lookups or code search), call "
+                    f"{LOAD_MORE_TOOLS} with the API's id first; its full tool set is then available."
                 )
         memory = self._context.get_memory(session_id)
         ctx_summary = memory.get_context_summary()
@@ -235,13 +256,18 @@ class GridscanAgent:
     _KB_DETERMINISTIC = re.compile(
         r'(?i)(?:'
         r'cip[\s-]?\d+'                           # CIP reference
-        r'|what\s+is\s+(?:a|an|the)\s+\w+'        # "what is a DRep" etc.
+        r'|what\s+is\s+(?:a|an)\s+\w+'            # "what is a DRep": a concept
         r'|how\s+does\s+\w+\s+work'               # "how does staking work"
         r'|(?:explain|describe)\s+(?:the\s+)?(?:eutxo|plutus|marlowe|ouroboros|shelley|byron|conway|babbage|alonzo|allegra|mary)'
         r'|documentation\s+(?:about|on|for)'
         r'|technical\s+(?:specification|note|guide)\b'
         r')'
     )
+
+    # "what is the X" is a concept question ("what is the eUTXO model") or a data question ("what is
+    # the latest block", "what is the balance of addr1..."). It only counts for the KB when nothing
+    # in the message points at live data.
+    _KB_WEAK = re.compile(r'(?i)what\s+is\s+the\s+\w+')
 
     _BOTH_DETERMINISTIC = re.compile(
         r'(?i)(?:'
@@ -354,7 +380,7 @@ Reply with ONLY the category name, nothing else."""
             return {"gridscan", "cardano_kb"}
 
         # Only route if we actually have both APIs
-        available = set(self._registry.api_ids) if self._v2_mode else {"gridscan"}
+        available = {a for a in self._registry.api_ids if self._registry.get_tools(a)} if self._v2_mode else {"gridscan"}
         if len(available) < 2:
             return available
 
@@ -367,7 +393,9 @@ Reply with ONLY the category name, nothing else."""
             return {"gridscan", "cardano_kb"}
 
         gs_match = bool(self._GRIDSCAN_DETERMINISTIC.search(msg))
-        kb_match = bool(self._KB_DETERMINISTIC.search(msg))
+        kb_match = bool(self._KB_DETERMINISTIC.search(msg)) or (
+            not gs_match and bool(self._KB_WEAK.search(msg))
+        )
 
         if gs_match and not kb_match:
             logger.info(f"Routing (deterministic): GRIDSCAN — '{msg[:60]}'")
@@ -696,6 +724,8 @@ Reply with ONLY the category name, nothing else."""
             # Tool hierarchy: use priority subset for combined routing to reduce token overhead
             use_priority = len(selected_apis) > 1
             active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
+            if use_priority:
+                active_oai_tools.append(_load_more_tools_def(selected_apis))
             # Build a focused tool_map for this request
             active_tool_map = {t["name"]: t for t in active_tools}
         else:
@@ -806,6 +836,20 @@ Reply with ONLY the category name, nothing else."""
                     except json.JSONDecodeError:
                         args = {}
 
+                    if tool_name == LOAD_MORE_TOOLS and self._v2_mode:
+                        wanted = args.get("api") if isinstance(args, dict) else None
+                        if wanted in selected_apis:
+                            have = {t["function"]["name"] for t in active_oai_tools}
+                            more, more_oai = self._get_tools_for_apis({wanted}, priority_only=False)
+                            added = [o for o in more_oai if o["function"]["name"] not in have]
+                            active_oai_tools = active_oai_tools + added
+                            active_tool_map.update({t["name"]: t for t in more})
+                            note = f"Loaded {len(added)} more {wanted} tools; they are available now."
+                        else:
+                            note = f"Unknown api {wanted!r}; use one of: {', '.join(sorted(selected_apis))}."
+                        oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": note})
+                        continue
+
                     # V2: Update active_tool_map if this tool is from an expanded set
                     if tool_name not in active_tool_map and tool_name in self._tool_map:
                         active_tool_map[tool_name] = self._tool_map[tool_name]
@@ -877,6 +921,8 @@ Reply with ONLY the category name, nothing else."""
                 else:
                     reply_text = self._context.expand_shortened(session_id, reply_text)
 
+                if self._v2_mode and len(apis_actually_used) > 1:
+                    self._context.get_memory(session_id).last_api_consulted = "both"
                 self._context.add_assistant_message(session_id, reply_text)
                 return {
                     "reply": reply_text,
@@ -1048,6 +1094,5 @@ Reply with ONLY the category name, nothing else."""
         return self._context.list_sessions()
 
     async def close(self):
-        if self._v2_mode:
-            await self._registry.close()
+        await self._registry.close()
         await self._api.close()

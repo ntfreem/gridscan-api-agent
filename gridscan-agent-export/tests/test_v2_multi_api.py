@@ -278,6 +278,9 @@ class TestRouting:
             "gridscan": APIEntry(default_gridscan_registration()),
             "cardano_kb": APIEntry(default_cardano_kb_registration()),
         }
+        # Routing only considers APIs that loaded tools.
+        for entry in agent._registry._apis.values():
+            entry.tools = [{"name": f"{entry.registration.api_id}_dummy"}]
         agent._context._sessions = {}
         return agent
 

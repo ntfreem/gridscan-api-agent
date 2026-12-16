@@ -30,7 +30,7 @@ export CARDANO_KB_API_KEY=ckb_your_key
 
 uvicorn gridscan_agent.test_server:app --port 8099     # chat UI at http://localhost:8099
 python -m gridscan_agent.test_cli                      # or chat in the terminal
-python -m pytest tests                                 # tests (no keys needed)
+pip install pytest pytest-asyncio && python -m pytest tests   # tests (no keys needed)
 ```
 
 Without KB credentials, the agent runs in Gridscan-only mode (V1-compatible).

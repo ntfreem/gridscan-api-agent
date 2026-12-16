@@ -174,7 +174,9 @@ class APIRegistry:
 
         result = [gridscan]
 
-        if kb_enabled or kb_key:
+        if (kb_enabled or kb_key) and not kb_base:
+            logger.warning("Cardano KB is enabled but CARDANO_KB_BASE_URL is not set: KB not loaded")
+        elif kb_enabled or kb_key:
             kb = default_cardano_kb_registration()
             kb.api_key = kb_key
             kb.base_url = kb_base
