@@ -247,7 +247,7 @@ class GridscanAgent:
         r'|pool1[a-z0-9]{50}'        # Pool ID
         r'|drep1[a-z0-9]{50}'        # DRep ID
         r'|\b[a-f0-9]{64}\b'         # 64-char hex hash
-        r'|(?:current|latest|recent|last)\s+(?:epoch|block|slot)'  # Live data requests
+        r'|(?:current|latest|recent|last)\s+(?:(?:cardano|network|mainnet|chain)\s+)?(?:epoch|block|slot)'  # Live data
         r'|(?:balance|utxo|delegation)\s+(?:of|for)\b'
         r'|show\s+me\s+(?:the\s+)?(?:transaction|tx|block|address|balance)'
         r')'
@@ -395,10 +395,13 @@ Reply with ONLY the category name, nothing else."""
             logger.info(f"Routing (deterministic): BOTH — '{msg[:60]}'")
             return {"gridscan", "cardano_kb"}
 
-        gs_match = bool(self._GRIDSCAN_DETERMINISTIC.search(msg))
-        kb_match = bool(self._KB_DETERMINISTIC.search(msg)) or (
-            not gs_match and bool(self._KB_WEAK.search(msg))
-        )
+        gs_spans = [m.span() for m in self._GRIDSCAN_DETERMINISTIC.finditer(msg)]
+        gs_match = bool(gs_spans)
+        # "what is the X" counts for the KB unless it is the data request itself ("what is the latest
+        # block"); a separate concept clause next to a data request makes the message ambiguous.
+        weak = any(not any(s < ge and gs < e for gs, ge in gs_spans)
+                   for s, e in (m.span() for m in self._KB_WEAK.finditer(msg)))
+        kb_match = bool(self._KB_DETERMINISTIC.search(msg)) or weak
 
         if gs_match and not kb_match:
             logger.info(f"Routing (deterministic): GRIDSCAN — '{msg[:60]}'")

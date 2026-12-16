@@ -235,6 +235,34 @@ def test_kb_instructions_cover_an_unavailable_knowledge_base():
         assert phrase in ins
 
 
+@pytest.mark.parametrize("msg,expected", [
+    ("What is the latest block?", {"gridscan"}),
+    ("What is the current Cardano epoch?", {"gridscan"}),
+    ("What is the eUTXO model?", {"cardano_kb"}),
+])
+def test_deterministic_routes_after_precutover_fix(msg, expected):
+    agent, _ = _v2_agent()
+    assert asyncio.run(agent._route_request(msg, "s")) == expected
+
+
+def test_concept_clause_next_to_a_data_request_is_not_routed_to_one_api(monkeypatch):
+    """Live verification: 'What is the NIGHT token and what is the current Cardano epoch?' went KB-only."""
+    agent, _ = _v2_agent()
+    asked = []
+
+    async def classify(msg, session_id):
+        asked.append(msg)
+        return "both"
+    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+    got = asyncio.run(agent._route_request("What is the NIGHT token and what is the current Cardano epoch?", "s"))
+    assert asked and got == {"gridscan", "cardano_kb"}
+
+
+def test_kb_instructions_cover_time_sensitive_documentation():
+    from gridscan_agent.config import CARDANO_KB_INSTRUCTIONS as ins
+    assert "not as verified current facts" in ins and "deadlines" in ins
+
+
 # ---- 5. KB without a base URL ----
 
 def test_kb_without_base_url_is_not_registered(monkeypatch):

@@ -311,6 +311,13 @@ DOCUMENT RETRIEVAL (by known identifier):
     should be checked against the documentation.
 25. In a combined answer, say which part is unavailable and why, separately from the parts you could
     answer.
+
+### Time-sensitive Documentation
+
+26. FAQs and guides can be out of date. For distribution or claim instructions, eligibility rules,
+    deadlines and time limits, fees, portals and redemption procedures, present them as what the named
+    document says, not as verified current facts, and say they should be confirmed with the official
+    current source. Do not add dates or conditions the document does not give.
 """
 
 
