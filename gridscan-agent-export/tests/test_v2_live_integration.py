@@ -122,7 +122,7 @@ class TestLiveKB:
         client = registry.get_client("cardano_kb")
         tools = registry.get_tools("cardano_kb")
         cip_tool = next(t for t in tools if t["_operation_id"] == "getCip")
-        result = await client.call_tool(cip_tool, {"number": 1694})
+        result = await client.call_tool(cip_tool, {"number": 30})
         assert result["success"], f"CIP lookup failed: {result}"
         await registry.close()
 

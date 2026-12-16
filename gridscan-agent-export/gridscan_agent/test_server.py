@@ -79,7 +79,7 @@ async def startup():
     config = AgentConfig(
         anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
         gridscan_api_key=os.environ.get("GRIDSCAN_API_KEY", ""),
-        model=os.environ.get("AGENT_MODEL", "claude-sonnet-4-5-20250929"),
+        model=os.environ.get("AGENT_MODEL", "claude-sonnet-5-5"),
         gridscan_base_url=os.environ.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io"),
         routing_mode=os.environ.get("AGENT_API_ROUTING_MODE", "auto"),
     )

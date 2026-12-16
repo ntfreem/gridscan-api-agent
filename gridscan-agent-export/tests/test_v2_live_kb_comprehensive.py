@@ -209,7 +209,7 @@ class TestKBDirectAccess:
         registry = await _create_kb_registry()
         client = registry.get_client("cardano_kb")
         tool = _get_tool(registry, "getCip")
-        result = await client.call_tool(tool, {"number": 1694})
+        result = await client.call_tool(tool, {"number": 30})  # the KB holds a subset of CIPs; 1694 isn't in it
         assert result["success"], f"getCip failed: {result}"
         await registry.close()
 
@@ -302,7 +302,7 @@ class TestKBBatchOperations:
         entry_ids = [e["entry_id"] for e in search_result["data"]["data"] if "entry_id" in e][:3]
         if len(entry_ids) >= 2:
             batch_tool = _get_tool(registry, "batchGetEntries")
-            result = await client.call_tool(batch_tool, {"entry_ids": entry_ids})
+            result = await client.call_tool(batch_tool, {"ids": entry_ids})
             assert result["success"]
         await registry.close()
 
@@ -316,7 +316,7 @@ class TestKBBatchOperations:
         chunk_ids = [e["chunk_id"] for e in search_result["data"]["data"] if "chunk_id" in e][:3]
         if len(chunk_ids) >= 2:
             batch_tool = _get_tool(registry, "batchGetChunks")
-            result = await client.call_tool(batch_tool, {"chunk_ids": chunk_ids})
+            result = await client.call_tool(batch_tool, {"ids": chunk_ids})
             assert result["success"]
         await registry.close()
 
