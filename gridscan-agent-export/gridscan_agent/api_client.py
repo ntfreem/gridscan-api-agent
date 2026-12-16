@@ -1,8 +1,11 @@
 """
-HTTP client for making Gridscan API calls.
+HTTP client for making API calls using tool metadata.
 
-Handles authentication, rate limiting, URL building from tool metadata,
+Handles authentication, rate limiting, URL building from tool definitions,
 and returns raw JSON responses.
+
+V2: supports configurable auth headers for different APIs (Gridscan, Cardano KB, etc.),
+circuit breaker for failure resilience.
 """
 import time
 import json
@@ -41,13 +44,103 @@ class RateLimiter:
             self.tokens -= 1
 
 
+class CircuitBreaker:
+    """Prevents repeated calls to an API that is consistently failing.
+
+    States:
+        CLOSED   — normal operation, calls go through
+        OPEN     — fast-fail without HTTP calls (after `threshold` consecutive failures)
+        HALF_OPEN — after `cooldown_seconds`, allow one probe call; success → CLOSED, failure → OPEN
+
+    Thread-safe via asyncio.Lock.
+    """
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+    def __init__(self, threshold: int = 5, cooldown_seconds: float = 30.0):
+        self.threshold = threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._state = self.CLOSED
+        self._consecutive_failures = 0
+        self._opened_at: float = 0.0
+        self._lock = asyncio.Lock()
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    async def allow_request(self) -> bool:
+        """Check whether a request should be allowed through."""
+        async with self._lock:
+            if self._state == self.CLOSED:
+                return True
+            if self._state == self.OPEN:
+                elapsed = time.monotonic() - self._opened_at
+                if elapsed >= self.cooldown_seconds:
+                    self._state = self.HALF_OPEN
+                    logger.info(f"Circuit breaker → HALF_OPEN (cooldown {self.cooldown_seconds}s elapsed)")
+                    return True
+                return False
+            # HALF_OPEN: allow exactly one probe
+            return True
+
+    async def record_success(self):
+        """Record a successful call — resets the breaker."""
+        async with self._lock:
+            if self._consecutive_failures > 0 or self._state != self.CLOSED:
+                logger.info(f"Circuit breaker → CLOSED (success after {self._consecutive_failures} failures)")
+            self._consecutive_failures = 0
+            self._state = self.CLOSED
+
+    async def record_failure(self):
+        """Record a failed call — may trip the breaker."""
+        async with self._lock:
+            self._consecutive_failures += 1
+            if self._state == self.HALF_OPEN:
+                # Probe failed — reopen
+                self._state = self.OPEN
+                self._opened_at = time.monotonic()
+                logger.warning(f"Circuit breaker → OPEN (probe failed, waiting {self.cooldown_seconds}s)")
+            elif self._consecutive_failures >= self.threshold:
+                self._state = self.OPEN
+                self._opened_at = time.monotonic()
+                logger.warning(
+                    f"Circuit breaker → OPEN ({self._consecutive_failures} consecutive failures, "
+                    f"waiting {self.cooldown_seconds}s)"
+                )
+
+    def get_status(self) -> dict:
+        return {
+            "state": self._state,
+            "consecutive_failures": self._consecutive_failures,
+            "threshold": self.threshold,
+            "cooldown_seconds": self.cooldown_seconds,
+        }
+
+
 class GridscanAPIClient:
     """
-    Makes HTTP calls to the Gridscan API using tool metadata.
+    Makes HTTP calls to an API using tool metadata.
+
+    V2: auth_header_name and auth_header_value_prefix allow configuring authentication
+    for different APIs. Defaults to Gridscan's x-project-id header for backward compatibility.
 
     Usage:
-        client = GridscanAPIClient(base_url, api_key)
-        result = await client.call_tool(tool_def, {"stake_address": "stake1..."})
+        # Gridscan (backward compatible)
+        client = GridscanAPIClient(base_url="https://ada.api.gridscan.io", api_key="...")
+
+        # Cardano KB
+        client = GridscanAPIClient(
+            base_url="https://kb-api.example.com",
+            api_key="ckb_key_secret",
+            auth_header_name="X-API-Key",
+        )
     """
 
     def __init__(
@@ -57,11 +150,20 @@ class GridscanAPIClient:
         timeout: int = 30,
         max_per_minute: int = 50,
         max_log_entries: int = 10_000,
+        auth_header_name: str = "x-project-id",
+        auth_header_value_prefix: str = "",
+        api_id: str = "gridscan",
+        circuit_breaker_threshold: int = 5,
+        circuit_breaker_cooldown: float = 30.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.auth_header_name = auth_header_name
+        self.auth_header_value_prefix = auth_header_value_prefix
+        self.api_id = api_id
         self.rate_limiter = RateLimiter(max_per_minute)
+        self.circuit_breaker = CircuitBreaker(circuit_breaker_threshold, circuit_breaker_cooldown)
         self._client = httpx.AsyncClient(timeout=timeout)
         # The log keeps the most recent calls only; analytics are counted as calls happen, so they
         # still cover every call since start-up.
@@ -118,12 +220,45 @@ class GridscanAPIClient:
         if missing:
             return self._rejected(tool_def, "Missing required path parameter(s): " + ", ".join(missing))
 
+        # Circuit breaker: fast-fail if the API is in a failure state
+        if not await self.circuit_breaker.allow_request():
+            cb = self.circuit_breaker.get_status()
+            msg = (
+                f"API '{self.api_id}' circuit breaker is OPEN "
+                f"({cb['consecutive_failures']} consecutive failures). "
+                f"Will retry after cooldown ({cb['cooldown_seconds']}s)."
+            )
+            logger.warning(msg)
+            result = {
+                "success": False,
+                "status_code": 0,
+                "data": msg,
+                "endpoint": f"{method} {path}",
+                "url": f"{self.base_url}{path}",
+                "duration_ms": 0,
+                "circuit_breaker": "open",
+            }
+            entry = {
+                "tool": tool_def["name"],
+                "endpoint": result["endpoint"],
+                "api_id": tool_def.get("_api_id", self.api_id),
+                "status": 0,
+                "duration_ms": 0,
+                "success": False,
+                "timestamp": time.time(),
+                "circuit_breaker": "open",
+            }
+            self._call_log.append(entry)
+            self._count(entry)
+            return result
+
         await self.rate_limiter.acquire()
 
         url = f"{self.base_url}{path}"
         headers = {"Accept": "application/json"}
-        if self.api_key:
-            headers["x-project-id"] = self.api_key
+        if self.api_key and self.auth_header_name:
+            value = f"{self.auth_header_value_prefix}{self.api_key}" if self.auth_header_value_prefix else self.api_key
+            headers[self.auth_header_name] = value
 
         start = time.monotonic()
         try:
@@ -183,6 +318,7 @@ class GridscanAPIClient:
         entry = {
             "tool": tool_def["name"],
             "endpoint": result["endpoint"],
+            "api_id": tool_def.get("_api_id", self.api_id),
             "status": result["status_code"],
             "duration_ms": duration_ms,
             "success": result["success"],
@@ -191,6 +327,12 @@ class GridscanAPIClient:
         self._call_log.append(entry)
         self._count(entry)
         logger.info(f"API call: {result['endpoint']} → {result['status_code']} ({duration_ms}ms)")
+
+        # Update circuit breaker
+        if result["success"]:
+            await self.circuit_breaker.record_success()
+        else:
+            await self.circuit_breaker.record_failure()
 
         return result
 
