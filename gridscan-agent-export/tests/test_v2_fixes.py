@@ -203,6 +203,28 @@ def test_single_api_mode_reports_gridscan_as_the_api_used(monkeypatch):
     assert result["apis_used"] == ["gridscan"]
 
 
+# ---- Found in live verification ----
+
+def test_routing_classifier_leaves_room_for_thinking(monkeypatch):
+    """Claude 5.x always thinks first; with max_tokens=20 the answer never fit (content None)."""
+    agent, _ = _v2_agent()
+    seen = {}
+
+    async def acompletion(**params):
+        seen.update(params)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="KB_ONLY"))])
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", acompletion)
+    assert asyncio.run(agent._classify_with_llm("Tell me about governance", "s")) == "cardano_kb"
+    assert seen["max_tokens"] >= 1024
+
+
+def test_combined_mode_note_names_no_tool_that_does_not_exist():
+    """The note's example "pool delegators" led the model to invent a tool Gridscan doesn't have."""
+    agent, _ = _v2_agent()
+    prompt = agent._build_system_prompt("s", {"gridscan", "cardano_kb"}, priority_mode=True)
+    assert LOAD_MORE_TOOLS in prompt and "delegators" not in prompt
+
+
 # ---- 5. KB without a base URL ----
 
 def test_kb_without_base_url_is_not_registered(monkeypatch):

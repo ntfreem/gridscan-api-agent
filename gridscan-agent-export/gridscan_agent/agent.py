@@ -230,8 +230,8 @@ class GridscanAgent:
                 base += (
                     "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
                     f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
-                    f"the list (for example pool delegators, batch lookups or code search), call "
-                    f"{LOAD_MORE_TOOLS} with the API's id first; its full tool set is then available."
+                    f"the list, call {LOAD_MORE_TOOLS} with the API's id first; its full tool set is then "
+                    f"available. Never call a tool that is not in your list."
                 )
         memory = self._context.get_memory(session_id)
         ctx_summary = memory.get_context_summary()
@@ -327,7 +327,10 @@ Reply with ONLY the category name, nothing else."""
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": message},
                 ],
-                "max_tokens": 20,
+                # Claude 5.x models always think (adaptively) before answering, and the thinking
+                # counts toward max_tokens: with 20 the answer never fit and every classification
+                # fell back to "both". Only the tokens used are billed (typically 5-200 here).
+                "max_tokens": 1024,
                 "temperature": 0,
                 "drop_params": True,
             }
@@ -586,7 +589,8 @@ Reply with ONLY the category name, nothing else."""
         duration_ms, success, api_id)."""
         tool_def = self._tool_map.get(tool_name)
         if not tool_def:
-            payload = {"error": True, "message": f"Unknown tool: {tool_name}"}
+            payload = {"error": True, "message": f"Unknown tool: {tool_name}. It does not exist: use only the tools "
+                                                 f"you were given (or {LOAD_MORE_TOOLS}, if offered); never guess names."}
             call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": "unknown"}
             return json.dumps(payload), payload, call
 
@@ -845,6 +849,7 @@ Reply with ONLY the category name, nothing else."""
                             active_oai_tools = active_oai_tools + added
                             active_tool_map.update({t["name"]: t for t in more})
                             note = f"Loaded {len(added)} more {wanted} tools; they are available now."
+                            logger.info(f"{LOAD_MORE_TOOLS}: loaded {len(added)} more {wanted} tools")
                         else:
                             note = f"Unknown api {wanted!r}; use one of: {', '.join(sorted(selected_apis))}."
                         oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": note})
