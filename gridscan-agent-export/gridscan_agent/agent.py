@@ -598,7 +598,7 @@ Reply with ONLY the category name, nothing else."""
                 arguments = {}
 
         # V2: Route to correct client
-        api_id = tool_def.get("_api_id", "gridscan")
+        api_id = tool_def.get("_api_id") or "gridscan"  # V1 tools carry an empty _api_id
         if self._v2_mode:
             resolved = self._registry.resolve_tool(tool_name)
             if resolved:

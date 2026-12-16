@@ -187,6 +187,22 @@ async def test_failed_api_does_not_turn_on_multi_api_mode(monkeypatch):
     assert agent.tool_count == 1
 
 
+def test_single_api_mode_reports_gridscan_as_the_api_used(monkeypatch):
+    agent, clients = _v2_agent()
+    agent._v2_mode = False
+    agent._api = clients["gridscan"]
+    tool = dict(agent._tool_map["gridscan_block_latest_api_blocks_latest_get"], _api_id="")  # as V1 builds it
+    agent._tool_map = {tool["name"]: tool}
+    agent._tools_openai_format = []
+    script = [_reply(tool=tool["name"]), _reply("done")]
+
+    async def acompletion(**params):
+        return script.pop(0)
+    monkeypatch.setattr(agent_mod.litellm, "acompletion", acompletion)
+    result = asyncio.run(agent.chat("s", "latest block"))
+    assert result["apis_used"] == ["gridscan"]
+
+
 # ---- 5. KB without a base URL ----
 
 def test_kb_without_base_url_is_not_registered(monkeypatch):
