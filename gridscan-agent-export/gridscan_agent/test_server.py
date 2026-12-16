@@ -79,8 +79,9 @@ async def startup():
     config = AgentConfig(
         anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
         gridscan_api_key=os.environ.get("GRIDSCAN_API_KEY", ""),
-        model=os.environ.get("AGENT_MODEL", "claude-sonnet-4-5-20250929"),
+        model=os.environ.get("AGENT_MODEL", "claude-sonnet-5-5"),
         gridscan_base_url=os.environ.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io"),
+        routing_mode=os.environ.get("AGENT_API_ROUTING_MODE", "auto"),
     )
     _agent = GridscanAgent(config=config)
     if not os.environ.get("AGENT_API_KEY"):
@@ -113,6 +114,7 @@ class ChatResponse(BaseModel):
     raw_json: list | None = None
     model: str | None = None
     key_source: str | None = None    # "request" (the caller's key) or "operator" (ANTHROPIC_API_KEY)
+    apis_used: list | None = None    # V2: which APIs were consulted
 
 
 # --- Endpoints ---
@@ -185,11 +187,29 @@ async def api_call_log():
 
 @app.get("/api/health")
 async def health():
-    return {
+    result = {
         "status": "ok",
         "tools_loaded": _agent.tool_count if _agent else 0,
         "initialized": _agent is not None and _agent._initialized,
+        "version": "2.0.0",
     }
+    if _agent and _agent.v2_mode:
+        result["v2_mode"] = True
+        result["apis"] = {}
+        for api_id in _agent.registry.api_ids:
+            entry = _agent.registry.get_api(api_id)
+            if entry:
+                api_info = {
+                    "name": entry.registration.name,
+                    "tools": len(entry.tools),
+                    "has_base_url": bool(entry.registration.base_url),
+                    "healthy": entry.healthy,
+                }
+                # Include circuit breaker status if the client has one
+                if entry.client and hasattr(entry.client, 'circuit_breaker'):
+                    api_info["circuit_breaker"] = entry.client.circuit_breaker.get_status()
+                result["apis"][api_id] = api_info
+    return result
 
 
 @app.get("/api/analytics")

@@ -1,27 +1,39 @@
-# gridscan-agent
+# gridscan-agent V2
 
 A Python package that answers questions about the **Cardano blockchain** with live data from the
-[Gridscan API](https://ada.api.gridscan.io). Claude receives every Gridscan endpoint (89 today,
-loaded from the API's OpenAPI spec) as a tool, picks the ones a question needs, calls them, and
-answers from the real JSON.
+[Gridscan API](https://ada.api.gridscan.io) and technical knowledge from the **Cardano Knowledge Base API**.
+
+**V2** adds intelligent dual-API retrieval: the agent determines whether a question needs blockchain
+data (Gridscan), technical documentation (Cardano KB), or both — then retrieves, combines, and
+explains using evidence from both sources.
+
+| API | Purpose | Endpoints |
+|-----|---------|-----------|
+| Gridscan | Live blockchain data: transactions, blocks, addresses, staking, governance, assets | 89 |
+| Cardano KB | Technical documentation: CIPs, protocol specs, developer guides, Cardano knowledge | 32 |
 
 Use it as a web server (chat UI + JSON API), as a terminal chat, or embedded in your own Python app.
 
 ## Quick start
 
-From this folder:
-
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt            # or: pip install .   (adds the gridscan-agent-cli command)
+pip install -r requirements.txt
 
 export ANTHROPIC_API_KEY=sk-ant-...
-export GRIDSCAN_API_KEY=your-gridscan-key  # free key: POST https://ada.api.gridscan.io/api/signup
+export GRIDSCAN_API_KEY=your-gridscan-key
+
+# V2: Optional Cardano KB
+export CARDANO_KB_API_ENABLED=true
+export CARDANO_KB_BASE_URL=http://your-kb-host:port
+export CARDANO_KB_API_KEY=ckb_your_key
 
 uvicorn gridscan_agent.test_server:app --port 8099     # chat UI at http://localhost:8099
 python -m gridscan_agent.test_cli                      # or chat in the terminal
-python -m pytest tests                                 # tests (pip install pytest); no keys needed
+pip install pytest pytest-asyncio && python -m pytest tests   # tests (no keys needed)
 ```
+
+Without KB credentials, the agent runs in Gridscan-only mode (V1-compatible).
 
 In your own code:
 

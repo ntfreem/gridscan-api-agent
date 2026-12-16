@@ -93,6 +93,7 @@ _SHORTENED = re.compile(r'(?<![a-z0-9_])([a-z0-9_]{4,})(\.{2,}|\u2026)([a-z0-9]{
 @dataclass
 class SessionMemory:
     """Remembered identifiers for a single session."""
+    # Blockchain identifiers (Gridscan)
     stake_addresses: list[str] = field(default_factory=list)
     payment_addresses: list[str] = field(default_factory=list)
     pool_ids: list[str] = field(default_factory=list)
@@ -108,6 +109,15 @@ class SessionMemory:
     # The model only ever sees a tool result during the turn it was fetched, so without
     # this a later "the tx ending 92b" can't be resolved to the full hash.
     seen: list = field(default_factory=list)
+
+    # KB-specific references (Cardano Knowledge Base)
+    kb_entry_ids: list[str] = field(default_factory=list)      # e.g. "e_01HQRST"
+    kb_chunk_ids: list[str] = field(default_factory=list)       # e.g. "c_01HQRST_01"
+    kb_source_urls: list[str] = field(default_factory=list)     # source/provenance URLs
+    kb_concepts: list[str] = field(default_factory=list)        # document titles, categories, technical terms
+
+    # Cross-API context
+    last_api_consulted: str = ""  # "gridscan", "cardano_kb", or "both"
 
     def add(self, entity_type: str, value: str | int, set_last: bool = True):
         """Add an identifier to memory, keeping most recent first.
@@ -131,6 +141,31 @@ class SessionMemory:
         self.seen = [s for s in self.seen if s[0] != value]
         self.seen.insert(0, (value, kind, label))
         del self.seen[SEEN_LIMIT:]
+
+    # KB-specific helpers — bounded, most recent first, deduped
+    def add_kb_entry_id(self, entry_id: str):
+        if entry_id in self.kb_entry_ids:
+            self.kb_entry_ids.remove(entry_id)
+        self.kb_entry_ids.insert(0, entry_id)
+        del self.kb_entry_ids[20:]
+
+    def add_kb_chunk_id(self, chunk_id: str):
+        if chunk_id in self.kb_chunk_ids:
+            self.kb_chunk_ids.remove(chunk_id)
+        self.kb_chunk_ids.insert(0, chunk_id)
+        del self.kb_chunk_ids[30:]
+
+    def add_kb_source_url(self, url: str):
+        if url in self.kb_source_urls:
+            self.kb_source_urls.remove(url)
+        self.kb_source_urls.insert(0, url)
+        del self.kb_source_urls[10:]
+
+    def add_kb_concept(self, concept: str):
+        if concept in self.kb_concepts:
+            self.kb_concepts.remove(concept)
+        self.kb_concepts.insert(0, concept)
+        del self.kb_concepts[20:]
 
     def seen_as_block_hash(self, value: str) -> bool:
         """Whether an API result showed this value as a block hash: a block field, or the "hash"
@@ -180,6 +215,17 @@ class SessionMemory:
             parts.append(f"Remembered assets: {', '.join(self.asset_units[:5])}")
         if self.last_entity_type:
             parts.append(f"Last referenced entity: {self.last_entity_type} = {self.last_entity_value}")
+        # KB references
+        if self.kb_entry_ids:
+            parts.append(f"Remembered KB entry IDs: {', '.join(self.kb_entry_ids[:10])}")
+        if self.kb_chunk_ids:
+            parts.append(f"Remembered KB chunk IDs: {', '.join(self.kb_chunk_ids[:10])}")
+        if self.kb_source_urls:
+            parts.append(f"Remembered KB source URLs: {', '.join(self.kb_source_urls[:5])}")
+        if self.kb_concepts:
+            parts.append(f"Remembered KB concepts/topics: {', '.join(self.kb_concepts[:10])}")
+        if self.last_api_consulted:
+            parts.append(f"Last API consulted: {self.last_api_consulted}")
         if self.seen:
             recent = self.seen[:SEEN_IN_PROMPT]
             more = len(self.seen) - len(recent)

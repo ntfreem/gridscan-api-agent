@@ -4,7 +4,11 @@ Main agent orchestrator.
 Ties together the AI model, tool definitions, API client,
 and conversation context into a single chat() interface.
 
-Supports two backends:
+V2: intelligent dual-API retrieval across Gridscan (blockchain data)
+and Cardano KB (technical knowledge), with dynamic cross-API context
+engineering and evidence-based combined responses.
+
+Supports two LLM backends:
   1. Emergent universal key (EMERGENT_LLM_KEY) — via litellm proxy
   2. Raw Anthropic SDK (ANTHROPIC_API_KEY) — for standalone/exported usage
 """
@@ -12,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,12 +24,54 @@ import contextvars
 
 import litellm
 
-from gridscan_agent.config import AgentConfig
+from gridscan_agent.config import (
+    AgentConfig,
+    CARDANO_KB_INSTRUCTIONS,
+    ROUTING_PREAMBLE,
+    GRIDSCAN_PRIORITY_OPERATIONS,
+    KB_PRIORITY_OPERATIONS,
+)
 from gridscan_agent.spec_loader import load_openapi_spec, build_tool_definitions
 from gridscan_agent.api_client import GridscanAPIClient
+from gridscan_agent.registry import APIRegistry
 from gridscan_agent.context import ConversationContext, SessionMemory
 
 logger = logging.getLogger("gridscan_agent")
+
+
+# --- Helpers ---
+
+_FOLLOW_UP_PATTERNS = re.compile(
+    r'(?i)^(?:and\b|also\b|what\s+about|how\s+about|tell\s+me\s+more|'
+    r'can\s+you\s+(?:also|explain|show)|now\s+show|'
+    r'what\s+(?:did|does|was|were|is)\s+(?:that|this|it)|'
+    r'(?:this|that|the)\s+(?:same|previous|last|above))',
+)
+
+
+# A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
+LOAD_MORE_TOOLS = "load_more_tools"
+
+
+def _load_more_tools_def(api_ids) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": LOAD_MORE_TOOLS,
+            "description": ("Load every tool of one API when the operation you need is not in your current "
+                            "tool list. Makes no API call; the tools are available on your next step."),
+            "parameters": {
+                "type": "object",
+                "properties": {"api": {"type": "string", "enum": sorted(api_ids)}},
+                "required": ["api"],
+            },
+        },
+    }
+
+
+def _is_follow_up(message: str) -> bool:
+    """Detect whether a message is a conversational follow-up to previous context."""
+    return bool(_FOLLOW_UP_PATTERNS.search(message.strip()))
 
 
 def _get_emergent_proxy_url():
@@ -43,10 +90,10 @@ request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar("request_a
 
 class GridscanAgent:
     """
-    Cardano blockchain AI agent backed by the Gridscan API.
+    Cardano intelligence agent backed by Gridscan API and Cardano Knowledge Base.
 
-    The model receives all API endpoints as tools, picks which to call,
-    gets raw JSON back, and answers the user using real data.
+    V2: intelligently selects which API(s) to consult, supports dynamic
+    cross-API retrieval, and combines blockchain data with technical knowledge.
 
     Usage:
         agent = GridscanAgent(
@@ -80,6 +127,10 @@ class GridscanAgent:
         self._emergent_key = emergent_llm_key or os.environ.get("EMERGENT_LLM_KEY", "")
         self._use_emergent = bool(self._emergent_key) and not self.config.anthropic_api_key
 
+        # V2: Multi-API registry
+        self._registry = APIRegistry(self.config)
+
+        # V1 compat: single API client (used when registry isn't initialized)
         self._api = GridscanAPIClient(
             base_url=self.config.gridscan_base_url,
             api_key=self.config.gridscan_api_key,
@@ -93,9 +144,10 @@ class GridscanAgent:
             max_sessions=self.config.max_sessions,
         )
         self._tools: list[dict] = []
-        self._tools_openai_format: list[dict] = []  # OpenAI function-calling format (works cross-provider via litellm)
-        self._tools_anthropic_format: list[dict] = []  # Native Anthropic format
+        self._tools_openai_format: list[dict] = []
+        self._tools_anthropic_format: list[dict] = []
         self._tool_map: dict[str, dict] = {}
+        self._v2_mode = False  # True when multi-API registry is active
         self._initialized = False
         self._init_lock = asyncio.Lock()
 
@@ -109,8 +161,28 @@ class GridscanAgent:
                 await self._load_tools()
 
     async def _load_tools(self):
+        # V2: Try multi-API registry first
+        try:
+            summary = await self._registry.initialize()
+            total_tools = sum(e["tools_loaded"] for e in summary.values())
+            # Multi-API mode only when at least two APIs really loaded tools: an API that failed to
+            # load would otherwise be routed to with no tools to call.
+            if sum(1 for e in summary.values() if e["tools_loaded"] > 0) > 1:
+                # Multi-API mode active
+                self._v2_mode = True
+                self._tools = self._registry.all_tools
+                self._tool_map = {t["name"]: t for t in self._tools}
+                self._rebuild_tool_formats(self._tools)
+                logger.info(f"V2 mode: {len(summary)} APIs, {len(self._tools)} total tools")
+                for api_id, info in summary.items():
+                    logger.info(f"  {api_id}: {info['tools_loaded']} tools, spec={info['spec_source']}")
+                self._initialized = True
+                return
+        except Exception as e:
+            logger.warning(f"V2 registry init failed ({e}), falling back to V1 single-API mode")
+
+        # V1 fallback: single Gridscan API
         logger.info(f"Loading OpenAPI spec from {self.config.openapi_spec_url}")
-        # The spec fetch is a blocking HTTP call: run it in a thread so other chats keep going.
         spec = await asyncio.to_thread(load_openapi_spec, self.config.openapi_spec_url)
 
         self._tools = build_tool_definitions(
@@ -118,10 +190,18 @@ class GridscanAgent:
             excluded_operations=self.config.excluded_endpoints,
             included_tags=self.config.included_tags,
         )
+        self._tool_map = {t["name"]: t for t in self._tools}
+        self._rebuild_tool_formats(self._tools)
 
-        for tool in self._tools:
-            self._tool_map[tool["name"]] = tool
-            # OpenAI function-calling format (used by litellm)
+        self._initialized = True
+        backend = "emergent/litellm" if self._use_emergent else "anthropic SDK"
+        logger.info(f"V1 mode: Loaded {len(self._tools)} tools | LLM backend: {backend}")
+
+    def _rebuild_tool_formats(self, tools: list[dict]):
+        """Build OpenAI and Anthropic format tool lists from internal tool defs."""
+        self._tools_openai_format = []
+        self._tools_anthropic_format = []
+        for tool in tools:
             self._tools_openai_format.append({
                 "type": "function",
                 "function": {
@@ -130,22 +210,258 @@ class GridscanAgent:
                     "parameters": tool["input_schema"],
                 },
             })
-            # Native Anthropic format
             self._tools_anthropic_format.append({
                 "name": tool["name"],
                 "description": tool["description"],
                 "input_schema": tool["input_schema"],
             })
 
-        self._initialized = True
-        backend = "emergent/litellm" if self._use_emergent else "anthropic SDK"
-        logger.info(f"Loaded {len(self._tools)} tools | LLM backend: {backend}")
-
-    def _build_system_prompt(self, session_id: str) -> str:
+    def _build_system_prompt(self, session_id: str, selected_apis: set[str] | None = None,
+                            priority_mode: bool = False) -> str:
         base = self.config.system_prompt
+        # V2: Add routing preamble and KB instructions when multi-API
+        if self._v2_mode:
+            preamble = ROUTING_PREAMBLE
+            if selected_apis and "cardano_kb" in selected_apis:
+                preamble += CARDANO_KB_INSTRUCTIONS
+            base = preamble + "\n\n" + base
+            # Tool hierarchy note: when using priority subset, tell the model more are available
+            if priority_mode:
+                base += (
+                    "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
+                    f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
+                    f"the list, call {LOAD_MORE_TOOLS} with the API's id first; its full tool set is then "
+                    f"available. Never call a tool that is not in your list."
+                )
         memory = self._context.get_memory(session_id)
         ctx_summary = memory.get_context_summary()
         return f"{base}\n\n## Current Session Context\n{ctx_summary}"
+
+    # ---- V2: Intelligent API Routing ----
+
+    # Fast-path deterministic patterns — these are unambiguous and don't need LLM classification
+    _GRIDSCAN_DETERMINISTIC = re.compile(
+        r'(?i)(?:'
+        r'addr1[a-z0-9]{50}'         # Payment address
+        r'|stake1[a-z0-9]{50}'       # Stake address
+        r'|pool1[a-z0-9]{50}'        # Pool ID
+        r'|drep1[a-z0-9]{50}'        # DRep ID
+        r'|\b[a-f0-9]{64}\b'         # 64-char hex hash
+        r'|(?:current|latest|recent|last)\s+(?:epoch|block|slot)'  # Live data requests
+        r'|(?:balance|utxo|delegation)\s+(?:of|for)\b'
+        r'|show\s+me\s+(?:the\s+)?(?:transaction|tx|block|address|balance)'
+        r')'
+    )
+
+    _KB_DETERMINISTIC = re.compile(
+        r'(?i)(?:'
+        r'cip[\s-]?\d+'                           # CIP reference
+        r'|what\s+is\s+(?:a|an)\s+\w+'            # "what is a DRep": a concept
+        r'|how\s+does\s+\w+\s+work'               # "how does staking work"
+        r'|(?:explain|describe)\s+(?:the\s+)?(?:eutxo|plutus|marlowe|ouroboros|shelley|byron|conway|babbage|alonzo|allegra|mary)'
+        r'|documentation\s+(?:about|on|for)'
+        r'|technical\s+(?:specification|note|guide)\b'
+        r')'
+    )
+
+    # "what is the X" is a concept question ("what is the eUTXO model") or a data question ("what is
+    # the latest block", "what is the balance of addr1..."). It only counts for the KB when nothing
+    # in the message points at live data.
+    _KB_WEAK = re.compile(r'(?i)what\s+is\s+the\s+\w+')
+
+    _BOTH_DETERMINISTIC = re.compile(
+        r'(?i)(?:'
+        r'explain\s+(?:this|the|that)\s+(?:transaction|block|governance|proposal|delegation|vote|stake)'
+        r'|(?:show|get)\s+.*\band\b\s+explain'
+        r'|explain\s+.*\band\b\s+(?:show|get)'
+        r'|what\s+does\s+(?:this|that)\s+(?:transaction|block|vote|proposal)\s+mean'
+        r')'
+    )
+
+    # LLM classification prompt — lightweight single-shot classification, not an agent loop
+    _ROUTE_CLASSIFICATION_PROMPT = """Classify this user message into exactly one routing category for a Cardano blockchain assistant.
+
+The assistant has two data sources:
+1. GRIDSCAN — live blockchain data: transactions, blocks, epochs, addresses, stake accounts, pools, delegation, rewards, governance votes, DReps, assets, network stats
+2. KNOWLEDGE_BASE — technical documentation: CIPs, protocol specs, developer guides, Cardano concepts, staking/governance/eUTXO explanations, Plutus/Marlowe smart contracts
+
+Categories:
+- GRIDSCAN_ONLY — needs only live blockchain data (account lookups, transaction details, current epoch, balances, actual rewards, real on-chain state)
+- KB_ONLY — needs only technical documentation (concept explanations, how things work, CIP details, protocol mechanics, development guides)
+- BOTH — needs live data AND documentation together (e.g. "explain this transaction", "show my rewards and explain how they're calculated", combined data+knowledge questions)
+- NONE — greetings, meta questions, or requests that need neither API
+
+{session_context}
+
+Reply with ONLY the category name, nothing else."""
+
+    async def _classify_with_llm(self, message: str, session_id: str) -> str:
+        """Use a lightweight LLM call to classify ambiguous routing.
+
+        Returns one of: 'gridscan', 'cardano_kb', 'both', 'none'.
+        Falls back to 'both' on any error (safe default).
+        """
+        memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
+        session_ctx = ""
+        if memory:
+            apis_in_session = set()
+            if memory.tx_hashes or memory.stake_addresses or memory.pool_ids or memory.block_hashes:
+                apis_in_session.add("gridscan")
+            if memory.kb_entry_ids or memory.kb_chunk_ids or memory.kb_concepts:
+                apis_in_session.add("cardano_kb")
+            if apis_in_session:
+                ctx_parts = []
+                if "gridscan" in apis_in_session:
+                    ctx_parts.append("Previous conversation involved blockchain data lookups.")
+                if "cardano_kb" in apis_in_session:
+                    ctx_parts.append("Previous conversation involved knowledge base queries.")
+                session_ctx = "Session context: " + " ".join(ctx_parts)
+
+        prompt = self._ROUTE_CLASSIFICATION_PROMPT.format(
+            session_context=session_ctx if session_ctx else "No previous session context."
+        )
+
+        try:
+            params = {
+                "messages": [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": message},
+                ],
+                # Claude 5.x models always think (adaptively) before answering, and the thinking
+                # counts toward max_tokens: with 20 the answer never fit and every classification
+                # fell back to "both". Only the tokens used are billed (typically 5-200 here).
+                "max_tokens": 1024,
+                "temperature": 0,
+                "drop_params": True,
+            }
+
+            request_key = request_api_key.get()
+            if self._use_emergent and not request_key:
+                proxy_url = _get_emergent_proxy_url()
+                params["model"] = self.config.model
+                params["api_key"] = self._emergent_key
+                params["api_base"] = proxy_url + "/llm"
+                params["custom_llm_provider"] = "openai"
+            else:
+                params["model"] = f"anthropic/{self.config.model}"
+                params["api_key"] = request_key or self.config.anthropic_api_key
+
+            response = await litellm.acompletion(**params)
+            classification = response.choices[0].message.content.strip().upper()
+
+            mapping = {
+                "GRIDSCAN_ONLY": "gridscan",
+                "KB_ONLY": "cardano_kb",
+                "BOTH": "both",
+                "NONE": "none",
+            }
+            result = mapping.get(classification, "both")
+            logger.info(f"LLM routing classification: '{message[:60]}...' → {result}")
+            return result
+
+        except Exception as e:
+            logger.warning(f"LLM routing classification failed ({e}), defaulting to 'both'")
+            return "both"
+
+    async def _route_request(self, message: str, session_id: str) -> set[str]:
+        """Determine which API(s) to consult for this request.
+
+        Uses a three-tier strategy:
+        1. Config-forced modes (bypass all classification)
+        2. Deterministic fast-path for unambiguous patterns (no LLM call)
+        3. LLM-guided classification for ambiguous/complex queries
+
+        Returns a set of api_ids: {'gridscan'}, {'cardano_kb'}, or {'gridscan', 'cardano_kb'}.
+        """
+        # Tier 0: Config-forced modes
+        routing_mode = self.config.routing_mode
+        if routing_mode == "gridscan_only":
+            return {"gridscan"}
+        if routing_mode == "cardano_kb_only":
+            return {"cardano_kb"}
+        if routing_mode == "both":
+            return {"gridscan", "cardano_kb"}
+
+        # Only route if we actually have both APIs
+        available = {a for a in self._registry.api_ids if self._registry.get_tools(a)} if self._v2_mode else {"gridscan"}
+        if len(available) < 2:
+            return available
+
+        msg = message.strip()
+
+        # Tier 1: Deterministic fast-path — unambiguous patterns
+        both_match = bool(self._BOTH_DETERMINISTIC.search(msg))
+        if both_match:
+            logger.info(f"Routing (deterministic): BOTH — '{msg[:60]}'")
+            return {"gridscan", "cardano_kb"}
+
+        gs_match = bool(self._GRIDSCAN_DETERMINISTIC.search(msg))
+        kb_match = bool(self._KB_DETERMINISTIC.search(msg)) or (
+            not gs_match and bool(self._KB_WEAK.search(msg))
+        )
+
+        if gs_match and not kb_match:
+            logger.info(f"Routing (deterministic): GRIDSCAN — '{msg[:60]}'")
+            return {"gridscan"}
+
+        if kb_match and not gs_match:
+            logger.info(f"Routing (deterministic): KB — '{msg[:60]}'")
+            return {"cardano_kb"}
+
+        # Both deterministic patterns matched — still ambiguous, fall through to LLM
+        # Neither matched — also ambiguous, fall through to LLM
+
+        # Check follow-up with session context first (cheap, no LLM needed)
+        memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
+        if _is_follow_up(msg) and memory:
+            last_api = memory.last_api_consulted
+            if last_api:
+                logger.info(f"Routing (follow-up): {last_api} — '{msg[:60]}'")
+                return {last_api} if last_api != "both" else {"gridscan", "cardano_kb"}
+
+        # Tier 2: LLM-guided classification for ambiguous queries
+        classification = await self._classify_with_llm(msg, session_id)
+
+        if classification == "gridscan":
+            return {"gridscan"}
+        elif classification == "cardano_kb":
+            return {"cardano_kb"}
+        elif classification == "none":
+            # No retrieval needed — present both so the model can decide at tool-call time
+            return {"gridscan", "cardano_kb"}
+        else:  # "both" or any fallback
+            return {"gridscan", "cardano_kb"}
+
+    def _get_tools_for_apis(self, api_ids: set[str], priority_only: bool = False) -> tuple[list[dict], list[dict]]:
+        """Get tool lists (internal + OpenAI format) for the selected APIs.
+
+        When priority_only=True (used for combined "both" routing), returns only the
+        high-priority subset of each API's tools to reduce context token usage.
+        The full set remains accessible via dynamic expansion in the agent loop.
+        """
+        tools = []
+        oai_tools = []
+        for api_id in api_ids:
+            api_tools = self._registry.get_tools(api_id)
+            if priority_only:
+                priority_ops = (
+                    GRIDSCAN_PRIORITY_OPERATIONS if api_id == "gridscan"
+                    else KB_PRIORITY_OPERATIONS if api_id == "cardano_kb"
+                    else set()
+                )
+                if priority_ops:
+                    api_tools = [t for t in api_tools if t.get("_operation_id") in priority_ops]
+            tools.extend(api_tools)
+            for t in api_tools:
+                oai_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t["input_schema"],
+                    },
+                })
+        return tools, oai_tools
 
     def _partial_reference_note(self, session_id: str, message: str) -> str:
         """Resolve "the tx ending 92b" / "43ab5bc9...7d6192b" to full identifiers the session
@@ -168,14 +484,16 @@ class GridscanAgent:
                              "the full value there, or ask the user for it.")
         return "\n".join(lines)
 
-    def _build_litellm_params(self, messages: list, system_prompt: str) -> dict:
+    def _build_litellm_params(self, messages: list, system_prompt: str, tools: list[dict] | None = None) -> dict:
         """Build the litellm.acompletion() params for either Emergent or raw Anthropic."""
-        # Prepend system message
         full_messages = [{"role": "system", "content": system_prompt}] + messages
+
+        # Use provided tools or fall back to all tools
+        active_tools = tools if tools is not None else self._tools_openai_format
 
         params = {
             "messages": full_messages,
-            "tools": self._tools_openai_format,
+            "tools": active_tools,
             "tool_choice": "auto",
             "max_tokens": self.config.max_tokens,
             "temperature": self.config.temperature,
@@ -263,16 +581,17 @@ class GridscanAgent:
     async def _execute_tool(self, tool_name: str, arguments: dict | str) -> tuple[str, Any, dict]:
         """Execute a single tool call.
 
+        V2: Routes to the correct API client based on tool registration.
+
         Returns ``(result_text, payload, call)``: ``result_text`` is what the model sees (capped
         at 50,000 characters to protect its context); ``payload`` is the complete API response,
         never truncated, for /raw output; ``call`` describes this call (endpoint, status_code,
-        duration_ms, success). ``call`` comes from this call's own result, not the shared call
-        log: a tool name the model made up never reaches the API, so the log's last entry would
-        be an earlier call."""
+        duration_ms, success, api_id)."""
         tool_def = self._tool_map.get(tool_name)
         if not tool_def:
-            payload = {"error": True, "message": f"Unknown tool: {tool_name}"}
-            call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False}
+            payload = {"error": True, "message": f"Unknown tool: {tool_name}. It does not exist: use only the tools "
+                                                 f"you were given (or {LOAD_MORE_TOOLS}, if offered); never guess names."}
+            call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": "unknown"}
             return json.dumps(payload), payload, call
 
         # Arguments might be a JSON string
@@ -282,13 +601,25 @@ class GridscanAgent:
             except json.JSONDecodeError:
                 arguments = {}
 
-        logger.info(f"Tool call: {tool_name}({json.dumps(arguments)[:200]})")
-        result = await self._api.call_tool(tool_def, arguments)
+        # V2: Route to correct client
+        api_id = tool_def.get("_api_id") or "gridscan"  # V1 tools carry an empty _api_id
+        if self._v2_mode:
+            resolved = self._registry.resolve_tool(tool_name)
+            if resolved:
+                client, _ = resolved
+            else:
+                client = self._api
+        else:
+            client = self._api
+
+        logger.info(f"Tool call: [{api_id}] {tool_name}({json.dumps(arguments)[:200]})")
+        result = await client.call_tool(tool_def, arguments)
         call = {
             "endpoint": result.get("endpoint", tool_name),
             "status_code": result.get("status_code", 0),
             "duration_ms": result.get("duration_ms", 0),
             "success": bool(result.get("success")),
+            "api_id": api_id,
         }
 
         if result["success"]:
@@ -299,7 +630,13 @@ class GridscanAgent:
                 "status_code": result["status_code"],
                 "message": result["data"],
             }
-        result_text = json.dumps(self._with_amounts(self._with_utc_times(payload)), indent=2, default=str)
+
+        # V2: Only apply Gridscan-specific preprocessing to Gridscan results
+        if api_id == "gridscan":
+            result_text = json.dumps(self._with_amounts(self._with_utc_times(payload)), indent=2, default=str)
+        else:
+            # KB results: pass through without blockchain-specific transforms
+            result_text = json.dumps(payload, indent=2, default=str)
 
         # Cap what the model sees; the complete payload is still returned for /raw output.
         if len(result_text) > 50000:
@@ -311,6 +648,8 @@ class GridscanAgent:
         """
         Process a user message and return the agent's response.
 
+        V2: Intelligently routes requests to Gridscan, Cardano KB, or both.
+
         Commands:
             /raw <query>  — returns complete unformatted JSON from API calls
             /tools        — lists all available tool names
@@ -321,7 +660,8 @@ class GridscanAgent:
                 "tool_calls": list,
                 "session_id": str,
                 "tokens_used": dict,
-                "raw_json": list | None,   # populated when /raw is used
+                "raw_json": list | None,
+                "apis_used": list,       # V2: which APIs were consulted
             }
         """
         if not self._initialized:
@@ -330,21 +670,38 @@ class GridscanAgent:
         # --- Handle /tools command ---
         stripped = user_message.strip()
         if stripped.lower() == "/tools":
-            by_tag: dict[str, list] = {}
-            for t in self._tools:
-                tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
-                by_tag.setdefault(tag, []).append(t["name"])
-            lines = [f"**{len(self._tools)} available endpoints:**\n"]
-            for tag in sorted(by_tag):
-                lines.append(f"\n**{tag}** ({len(by_tag[tag])})")
-                for name in by_tag[tag]:
-                    lines.append(f"  `{name}`")
+            if self._v2_mode:
+                lines = []
+                for api_id in self._registry.api_ids:
+                    api_tools = self._registry.get_tools(api_id)
+                    entry = self._registry.get_api(api_id)
+                    name = entry.registration.name if entry else api_id
+                    by_tag: dict[str, list] = {}
+                    for t in api_tools:
+                        tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
+                        by_tag.setdefault(tag, []).append(t["name"])
+                    lines.append(f"\n**{name}** ({len(api_tools)} endpoints)\n")
+                    for tag in sorted(by_tag):
+                        lines.append(f"**{tag}** ({len(by_tag[tag])})")
+                        for tname in by_tag[tag]:
+                            lines.append(f"  `{tname}`")
+            else:
+                by_tag = {}
+                for t in self._tools:
+                    tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
+                    by_tag.setdefault(tag, []).append(t["name"])
+                lines = [f"**{len(self._tools)} available endpoints:**\n"]
+                for tag in sorted(by_tag):
+                    lines.append(f"\n**{tag}** ({len(by_tag[tag])})")
+                    for name in by_tag[tag]:
+                        lines.append(f"  `{name}`")
             return {
                 "reply": "\n".join(lines),
                 "tool_calls": [],
                 "session_id": session_id,
                 "tokens_used": {"input": 0, "output": 0},
                 "raw_json": None,
+                "apis_used": [],
             }
 
         # --- Handle /raw command ---
@@ -360,10 +717,31 @@ class GridscanAgent:
                     "session_id": session_id,
                     "tokens_used": {"input": 0, "output": 0},
                     "raw_json": None,
+                    "apis_used": [],
                 }
 
         self._context.add_user_message(session_id, actual_message)
-        system_prompt = self._build_system_prompt(session_id)
+
+        # V2: Route to appropriate API(s)
+        if self._v2_mode:
+            selected_apis = await self._route_request(actual_message, session_id)
+            # Tool hierarchy: use priority subset for combined routing to reduce token overhead
+            use_priority = len(selected_apis) > 1
+            active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
+            if use_priority:
+                active_oai_tools.append(_load_more_tools_def(selected_apis))
+            # Build a focused tool_map for this request
+            active_tool_map = {t["name"]: t for t in active_tools}
+        else:
+            selected_apis = {"gridscan"}
+            use_priority = False
+            active_tools = self._tools
+            active_oai_tools = self._tools_openai_format
+            active_tool_map = self._tool_map
+
+        apis_actually_used: set[str] = set()
+
+        system_prompt = self._build_system_prompt(session_id, selected_apis, priority_mode=use_priority)
         system_prompt += self._partial_reference_note(session_id, actual_message)
         if raw_mode:
             system_prompt += "\n\nIMPORTANT: The user wants RAW JSON output. After calling the API, return the COMPLETE unformatted JSON response in a code block. Do NOT summarize, do NOT omit any fields, do NOT add commentary. Just the raw JSON."
@@ -375,14 +753,12 @@ class GridscanAgent:
 
         # Build messages in OpenAI format for litellm
         raw_messages = self._context.get_messages(session_id)
-        # Convert to plain OpenAI format
         oai_messages = []
         for msg in raw_messages:
             if msg["role"] == "user":
                 if isinstance(msg["content"], str):
                     oai_messages.append({"role": "user", "content": msg["content"]})
                 elif isinstance(msg["content"], list):
-                    # Tool results — convert to OpenAI tool message format
                     for item in msg["content"]:
                         if isinstance(item, dict) and item.get("type") == "tool_result":
                             oai_messages.append({
@@ -394,7 +770,6 @@ class GridscanAgent:
                 if isinstance(msg["content"], str):
                     oai_messages.append({"role": "assistant", "content": msg["content"]})
                 elif isinstance(msg["content"], list):
-                    # Assistant message with tool calls
                     tool_calls_in_msg = []
                     text_parts = []
                     for block in msg["content"]:
@@ -414,8 +789,11 @@ class GridscanAgent:
                         am["tool_calls"] = tool_calls_in_msg
                     oai_messages.append(am)
 
+        # V2: Track whether we should expand to the other API
+        expanded_once = False
+
         for iteration in range(self.config.max_tool_calls_per_turn + 1):
-            params = self._build_litellm_params(oai_messages, system_prompt)
+            params = self._build_litellm_params(oai_messages, system_prompt, active_oai_tools)
 
             try:
                 response = await litellm.acompletion(**params)
@@ -426,8 +804,10 @@ class GridscanAgent:
                     "tool_calls": tool_calls_made,
                     "session_id": session_id,
                     "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
-                "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
+                    "model": self.config.model,
+                    "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
+                    "apis_used": sorted(apis_actually_used),
                 }
 
             # Token usage
@@ -438,9 +818,7 @@ class GridscanAgent:
             choice = response.choices[0]
             message = choice.message
 
-            # Check for tool calls
             if message.tool_calls:
-                # Add assistant message with tool calls to conversation
                 assistant_msg = {
                     "role": "assistant",
                     "content": message.content or "",
@@ -455,7 +833,6 @@ class GridscanAgent:
                 }
                 oai_messages.append(assistant_msg)
 
-                # Execute each tool call
                 for tc in message.tool_calls:
                     tool_name = tc.function.name
                     try:
@@ -463,54 +840,104 @@ class GridscanAgent:
                     except json.JSONDecodeError:
                         args = {}
 
+                    if tool_name == LOAD_MORE_TOOLS and self._v2_mode:
+                        wanted = args.get("api") if isinstance(args, dict) else None
+                        if wanted in selected_apis:
+                            have = {t["function"]["name"] for t in active_oai_tools}
+                            more, more_oai = self._get_tools_for_apis({wanted}, priority_only=False)
+                            added = [o for o in more_oai if o["function"]["name"] not in have]
+                            active_oai_tools = active_oai_tools + added
+                            active_tool_map.update({t["name"]: t for t in more})
+                            note = f"Loaded {len(added)} more {wanted} tools; they are available now."
+                            logger.info(f"{LOAD_MORE_TOOLS}: loaded {len(added)} more {wanted} tools")
+                        else:
+                            note = f"Unknown api {wanted!r}; use one of: {', '.join(sorted(selected_apis))}."
+                        oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": note})
+                        continue
+
+                    # V2: Update active_tool_map if this tool is from an expanded set
+                    if tool_name not in active_tool_map and tool_name in self._tool_map:
+                        active_tool_map[tool_name] = self._tool_map[tool_name]
+
                     result_text, payload, call = await self._execute_tool(tool_name, args)
+                    api_id = call.get("api_id", "gridscan")
+                    apis_actually_used.add(api_id)
+
                     if call["success"]:
-                        # Keep the full identifiers: the result itself is gone after this turn.
                         self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {}, payload)
+                        # Track which API was consulted in session memory
+                        memory = self._context.get_memory(session_id)
+                        memory.last_api_consulted = api_id
+                        # KB-specific: remember entry_ids, chunk_ids from KB results
+                        if api_id == "cardano_kb" and isinstance(payload, dict):
+                            self._remember_kb_references(memory, tool_name, payload)
                     tool_calls_made.append({"tool": tool_name, **call, "arguments": args})
 
-                    # Capture raw JSON for /raw mode: the complete API response, not the
-                    # copy capped for the model (which no longer parses once cut).
                     if raw_mode:
                         raw_json_responses.append({
                             "tool": tool_name,
                             "endpoint": call["endpoint"],
+                            "api_id": api_id,
                             "data": payload,
                         })
 
-                    # Add tool result
                     oai_messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "content": result_text,
                     })
 
-                # Continue loop for next LLM call
                 continue
 
             else:
                 # No tool calls — final response
                 reply_text = message.content or "(no response)"
 
+                # V2: Dynamic API expansion — if the model's response indicates
+                # it needs the other API, expand tools and retry (once only)
+                if self._v2_mode and not expanded_once and len(selected_apis) < 2:
+                    other_api = {"gridscan", "cardano_kb"} - selected_apis
+                    if other_api and self._needs_other_api(reply_text, other_api):
+                        expanded_once = True
+                        # Add the other API's tools — full set for the expanded API
+                        new_api = other_api.pop()
+                        selected_apis.add(new_api)
+                        active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=False)
+                        active_tool_map = {t["name"]: t for t in active_tools}
+                        logger.info(f"V2: Dynamically expanding to include '{new_api}'")
+                        # Add a system note and continue the loop
+                        oai_messages.append({"role": "assistant", "content": reply_text})
+                        expansion_note = (
+                            f"You now have access to additional tools from the {new_api.replace('_', ' ').title()} API. "
+                            f"Please use them to provide a more complete answer."
+                        )
+                        oai_messages.append({"role": "user", "content": expansion_note})
+                        system_prompt = self._build_system_prompt(session_id, selected_apis)
+                        system_prompt += self._partial_reference_note(session_id, actual_message)
+                        continue
+
                 # In raw mode, override the reply with the actual raw JSON
                 if raw_mode and raw_json_responses:
                     json_blocks = []
                     for rj in raw_json_responses:
-                        json_blocks.append(f"**{rj['endpoint']}**\n```json\n{json.dumps(rj['data'], indent=2, default=str)}\n```")
+                        api_label = f" [{rj.get('api_id', '')}]" if self._v2_mode else ""
+                        json_blocks.append(f"**{rj['endpoint']}{api_label}**\n```json\n{json.dumps(rj['data'], indent=2, default=str)}\n```")
                     reply_text = "\n\n".join(json_blocks)
                 else:
-                    # Users copy identifiers into their next question; write any the model
-                    # shortened in full when the session knows exactly which one it is.
                     reply_text = self._context.expand_shortened(session_id, reply_text)
 
+                if self._v2_mode and len(apis_actually_used) > 1:
+                    self._context.get_memory(session_id).last_api_consulted = "both"
                 self._context.add_assistant_message(session_id, reply_text)
                 return {
                     "reply": reply_text,
                     "tool_calls": tool_calls_made,
                     "session_id": session_id,
                     "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
-                "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
+                    "model": self.config.model,
+                    "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
+                    "apis_used": sorted(apis_actually_used),
                 }
 
         return {
@@ -518,9 +945,74 @@ class GridscanAgent:
             "tool_calls": tool_calls_made,
             "session_id": session_id,
             "tokens_used": {"input": total_input_tokens, "output": total_output_tokens},
-            "model": self.config.model, "key_source": "request" if request_api_key.get() else "operator",
+            "model": self.config.model,
+            "key_source": "request" if request_api_key.get() else "operator",
             "raw_json": raw_json_responses,
+            "apis_used": sorted(apis_actually_used),
         }
+
+    def _needs_other_api(self, reply_text: str, other_apis: set[str]) -> bool:
+        """Detect if the model's response indicates it needs the other API."""
+        lower = reply_text.lower()
+        if "cardano_kb" in other_apis or "knowledge" in other_apis:
+            indicators = [
+                "technical documentation", "knowledge base", "don't have access to documentation",
+                "can't access technical", "protocol specification", "i would need",
+                "for a technical explanation", "documentation would help",
+                "i don't have information about how", "i can't explain the mechanism",
+            ]
+            return any(ind in lower for ind in indicators)
+        if "gridscan" in other_apis:
+            indicators = [
+                "actual blockchain data", "i would need to look up", "can't retrieve",
+                "don't have access to live", "real-time data", "need to query the blockchain",
+                "i can't show you the actual", "would need to fetch",
+            ]
+            return any(ind in lower for ind in indicators)
+        return False
+
+    @staticmethod
+    def _remember_kb_references(memory: SessionMemory, tool_name: str, payload: Any):
+        """Extract and remember KB-specific references from tool results."""
+        def _extract(node: Any, depth: int = 0):
+            if depth > 5:
+                return
+            if isinstance(node, dict):
+                # Entry IDs
+                for key in ("entry_id", "id"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.startswith("e_"):
+                        memory.add_kb_entry_id(val)
+                # Chunk IDs
+                for key in ("chunk_id",):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.startswith("c_"):
+                        memory.add_kb_chunk_id(val)
+                # Source URLs
+                for key in ("source_url", "canonical_url", "url"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.startswith("http"):
+                        memory.add_kb_source_url(val)
+                # Titles / concepts
+                title = node.get("title")
+                if isinstance(title, str) and len(title) > 3:
+                    memory.add_kb_concept(title)
+                # Categories
+                meta = node.get("metadata")
+                if isinstance(meta, dict):
+                    cats = meta.get("categories")
+                    if isinstance(cats, list):
+                        for c in cats:
+                            if isinstance(c, str):
+                                memory.add_kb_concept(c)
+                # Recurse
+                for v in node.values():
+                    _extract(v, depth + 1)
+            elif isinstance(node, list):
+                for item in node[:20]:  # Cap list traversal
+                    _extract(item, depth + 1)
+
+        _extract(payload)
 
     # --- Utility methods ---
 
@@ -534,20 +1026,53 @@ class GridscanAgent:
 
     @property
     def api_call_log(self) -> list[dict]:
+        if self._v2_mode:
+            # Merge logs from all API clients
+            combined = []
+            for api_id in self._registry.api_ids:
+                client = self._registry.get_client(api_id)
+                if client:
+                    combined.extend(client.call_log)
+            combined.sort(key=lambda x: x.get("timestamp", 0))
+            return combined
         return self._api.call_log
 
     @property
     def api_analytics(self) -> dict:
         """Get aggregated analytics across all API calls."""
+        if self._v2_mode:
+            combined = {
+                "total_calls": 0,
+                "total_errors": 0,
+                "total_duration_ms": 0,
+                "apis": {},
+            }
+            for api_id in self._registry.api_ids:
+                client = self._registry.get_client(api_id)
+                if client:
+                    api_tools = self._registry.get_tools(api_id)
+                    analytics = client.get_analytics(total_endpoints=len(api_tools))
+                    combined["total_calls"] += analytics.get("total_calls", 0)
+                    combined["total_errors"] += analytics.get("total_errors", 0)
+                    combined["total_duration_ms"] += analytics.get("total_duration_ms", 0)
+                    combined["apis"][api_id] = analytics
+            combined["total_endpoints"] = len(self._tools)
+            return combined
         return self._api.get_analytics(total_endpoints=len(self._tools))
 
     @property
     def backend_type(self) -> str:
         return "emergent/litellm" if self._use_emergent else "anthropic"
 
+    @property
+    def v2_mode(self) -> bool:
+        return self._v2_mode
+
+    @property
+    def registry(self) -> APIRegistry:
+        return self._registry
+
     def get_session_memory(self, session_id: str) -> dict:
-        # Looking at a session that doesn't exist mustn't create it (that would let anyone fill
-        # memory with sessions just by asking about them).
         mem = self._context.get_memory(session_id) if self._context.has_session(session_id) else SessionMemory()
         return {
             "stake_addresses": mem.stake_addresses,
@@ -560,6 +1085,11 @@ class GridscanAgent:
             "epochs": mem.epochs,
             "block_numbers": mem.block_numbers,
             "last_entity": {"type": mem.last_entity_type, "value": mem.last_entity_value},
+            "last_api_consulted": mem.last_api_consulted,
+            "kb_entry_ids": mem.kb_entry_ids,
+            "kb_chunk_ids": mem.kb_chunk_ids,
+            "kb_source_urls": mem.kb_source_urls,
+            "kb_concepts": mem.kb_concepts,
         }
 
     def clear_session(self, session_id: str):
@@ -569,4 +1099,5 @@ class GridscanAgent:
         return self._context.list_sessions()
 
     async def close(self):
+        await self._registry.close()
         await self._api.close()
