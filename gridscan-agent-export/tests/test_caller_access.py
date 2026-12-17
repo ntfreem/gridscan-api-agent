@@ -327,3 +327,28 @@ def test_entries_read_the_knowledge_bases_envelope(server, monkeypatch):
     assert [e["entry_id"] for e in r["entries"]] == ["e2"] and r["missing"] == ["gone"]
     e = r["entries"][0]
     assert "Reviewed solution:" in e["content"] and e["tags"] == ["zendesk-reviewed-solution"] and e["is_active"] is True
+
+
+def test_a_class_filter_is_added_only_when_the_key_grants_more_than_the_caller_may_see(monkeypatch):
+    from gridscan_agent import access as A
+    monkeypatch.setenv("CARDANO_KB_API_KEY_PUBLIC", "pub")
+    monkeypatch.setenv("CARDANO_KB_API_KEY_FULL", "full")
+    def acc_for(classes):
+        c = A.Caller("c", "0" * 64, frozenset(classes), frozenset({"ws"}), A.KNOWN_APIS)
+        return A.access_for(c, "ws")
+    full, public = acc_for(A.ALL_CLASSES), acc_for(A.PUBLIC_CLASSES)
+    partial = acc_for(A.PUBLIC_CLASSES | {"internal_tech_note"})       # uses the full key, sees less
+    for acc in (full, public):
+        body = {"query": "q", "filters": {"group": "urls"}}
+        assert A.limit_kb_request(acc, "/v1/search/hybrid", "POST", {}, body) is None
+        assert "data_classes" not in body["filters"]                    # the tier key is the limit
+    body = {"query": "q", "filters": {"group": "urls"}}
+    assert A.limit_kb_request(partial, "/v1/search/hybrid", "POST", {}, body) is None
+    assert set(body["filters"]["data_classes"]) == A.PUBLIC_CLASSES | {"internal_tech_note"}
+    q = {}
+    assert A.limit_kb_request(partial, "/v1/entries", "GET", q, {}) is None and set(q["data_class"]) == partial.data_classes
+    # An explicit request for a hidden class is still refused, and a mixed one narrowed.
+    body = {"query": "q", "filters": {"data_classes": ["customer_ticket_solution"]}}
+    assert A.limit_kb_request(public, "/v1/search/hybrid", "POST", {}, body)
+    body = {"query": "q", "filters": {"data_classes": ["org_faq", "internal_tech_note"]}}
+    assert A.limit_kb_request(public, "/v1/search/hybrid", "POST", {}, body) is None and body["filters"]["data_classes"] == ["org_faq"]

@@ -70,6 +70,7 @@ class Access:
     data_classes: frozenset
     kb_key: str
     apis: frozenset = KNOWN_APIS
+    key_classes: frozenset = ALL_CLASSES   # what the tier's Knowledge Base key itself grants
 
 
 current: contextvars.ContextVar[Optional[Access]] = contextvars.ContextVar("access", default=None)
@@ -147,7 +148,8 @@ def access_for(caller: Caller, workspace: str, apis: Optional[list] = None) -> A
     ws = workspace if caller.allows_workspace(workspace) else ""
     if not ws:
         allowed = allowed - {"cardano_kb"}
-    return Access(caller.caller_id, ws, caller.data_classes, kb_key_for(caller), allowed)
+    key_classes = PUBLIC_CLASSES if caller.tier == "public" else ALL_CLASSES
+    return Access(caller.caller_id, ws, caller.data_classes, kb_key_for(caller), allowed, key_classes)
 
 
 def session_key(caller_id: str, workspace: str, session_id: str) -> str:
@@ -195,7 +197,11 @@ def limit_kb_request(acc: Access, path_template: str, method: str, query: dict, 
         return "The Knowledge Base is not configured for this caller."
     if path_template not in _NO_INSTANCE_PARAM:
         query["instance_id"] = acc.workspace           # replaces anything the model sent
-    if "data_class" in query or path_template in ("/v1/entries", "/v1/chunks", "/v1/stats", "/v1/coverage"):
+    # Without a class filter in the request, a filter is added only when the tier key grants more than
+    # the caller may see; otherwise the key's own scopes are the limit (an added all-classes filter only
+    # slows the Knowledge Base's query down, past its statement timeout for some searches).
+    must_narrow = not (acc.key_classes <= acc.data_classes)
+    if "data_class" in query or (must_narrow and path_template in ("/v1/entries", "/v1/chunks", "/v1/stats", "/v1/coverage")):
         classes = _narrow(query.get("data_class"), acc.data_classes)
         if not classes:
             return "None of the requested knowledge classes are available to this caller."
@@ -205,6 +211,9 @@ def limit_kb_request(acc: Access, path_template: str, method: str, query: dict, 
         targets = [s for s in searches if isinstance(s, dict)] if isinstance(searches, list) else [body]
         for target in targets:
             filters = _as_filters(target.get("filters"))
+            if not must_narrow and not filters.get("data_classes"):
+                target["filters"] = filters
+                continue
             classes = _narrow(filters.get("data_classes"), acc.data_classes)
             if not classes:
                 return "None of the requested knowledge classes are available to this caller."
