@@ -307,3 +307,23 @@ def test_evidence_is_grouped_and_limited_to_the_caller(server, monkeypatch):
     assert all(s["params"]["instance_id"] == WS for s in seen)
     assert c.post("/api/evidence", json={"query": "x"}, headers=H(BB_KEY, ws=None)).status_code == 400
     assert c.post("/api/evidence", json={"query": "x", "groups": ["secrets"]}, headers=H(BB_KEY)).status_code == 422
+
+
+def test_entries_read_the_knowledge_bases_envelope(server, monkeypatch):
+    srv, c = server
+
+    class Stub:
+        async def call_tool(self, tool_def, params):
+            if params["entry_id"] == "gone":
+                return {"success": False, "status_code": 404, "data": {"error": "not found"}}
+            return {"success": True, "status_code": 200, "data": {"data": {
+                "entry_id": params["entry_id"], "instance_id": WS, "title": "T", "type": "faq",
+                "data_class": "customer_ticket_solution", "content": "Ticket summary:\nx\n\nReviewed solution:\ny",
+                "metadata": {"tags": ["zendesk-reviewed-solution"], "priority": 0, "is_active": True, "parts": 1}},
+                "meta": {"request_id": "r"}}}
+    monkeypatch.setattr(srv._agent, "_initialized", True)
+    monkeypatch.setattr(srv, "_tool", lambda name: (Stub(), {"name": name}))
+    r = c.post("/api/evidence/entries", json={"entry_ids": ["e2", "gone"]}, headers=H(ZD_KEY)).json()
+    assert [e["entry_id"] for e in r["entries"]] == ["e2"] and r["missing"] == ["gone"]
+    e = r["entries"][0]
+    assert "Reviewed solution:" in e["content"] and e["tags"] == ["zendesk-reviewed-solution"] and e["is_active"] is True

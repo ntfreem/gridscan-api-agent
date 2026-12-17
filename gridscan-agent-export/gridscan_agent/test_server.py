@@ -443,6 +443,8 @@ async def evidence_entries(req: EntriesRequest, request: Request):
     entries, missing = [], []
     for e, r in zip(dict.fromkeys(req.entry_ids), results):
         data = r.get("data")
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):    # the KB's {"data": {...}, "meta"} envelope
+            data = data["data"]
         if r.get("success") and isinstance(data, dict) and data.get("entry_id"):
             entries.append(evidence_record({**data, "content": data.get("content") or ""}) | {"content": data.get("content") or ""})
         else:
