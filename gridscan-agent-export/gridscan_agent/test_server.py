@@ -380,6 +380,49 @@ async def _knowledge_available(acc) -> bool | None:
     return value
 
 
+class ToolCallRequest(BaseModel):
+    arguments: dict = Field(default_factory=dict)
+
+
+# APIs whose tools can be called directly (fixed lookups, no model). The Knowledge Base is not one of
+# them: its results go through /api/evidence, which applies the caller's knowledge limits.
+DIRECT_CALL_APIS = frozenset({"gridscan", "midnight"})
+
+
+@app.post("/api/tools/{tool_name}/call")
+async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
+    """One read-only API call by tool name, without the model: for fixed lookups such as an address's
+    redemption schedule. The same rate limits, circuit breaker and call log apply as for chat."""
+    if not _agent:
+        raise HTTPException(500, "Agent not initialized")
+    caller = _caller(request)
+    if access.enforced() and caller is None:
+        raise HTTPException(401, "Missing or wrong X-API-Key header")
+    if not _agent._initialized:
+        await _agent.initialize()
+    client, tool_def = _tool(tool_name)
+    if not client:
+        raise HTTPException(404, f"Unknown tool: {tool_name}")
+    api_id = tool_def.get("_api_id") or ""
+    if api_id not in DIRECT_CALL_APIS or tool_def.get("_method") != "GET":
+        raise HTTPException(403, "Only read-only Gridscan and Midnight tools can be called directly")
+    acc = access.access_for(caller, _workspace(request)) if caller else None
+    if acc is not None and api_id not in acc.apis:
+        raise HTTPException(403, f"This key may not use the {api_id} API")
+    unknown = sorted(set(req.arguments) - set(tool_def.get("_params_map") or {}))
+    if unknown:
+        raise HTTPException(422, f"Unknown argument(s) for {tool_name}: {', '.join(unknown)}")
+    token = access.current.set(acc) if acc is not None else None
+    try:
+        r = await client.call_tool(tool_def, req.arguments)
+    finally:
+        if token is not None:
+            access.current.reset(token)
+    return {"tool": tool_name, "api_id": api_id, "success": bool(r.get("success")),
+            "status_code": r.get("status_code"), "endpoint": r.get("endpoint"),
+            "duration_ms": r.get("duration_ms"), "data": r.get("data")}
+
+
 @app.post("/api/evidence")
 async def evidence(req: EvidenceRequest, request: Request):
     """Knowledge Base evidence for a question, chosen by this server (hybrid BM25 + semantic ranking,

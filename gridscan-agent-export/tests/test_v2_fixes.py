@@ -324,4 +324,4 @@ def test_kb_without_base_url_is_not_registered(monkeypatch):
     monkeypatch.setenv("CARDANO_KB_API_KEY", "ckb_x_y")
     monkeypatch.delenv("CARDANO_KB_BASE_URL", raising=False)
     regs = APIRegistry(AgentConfig())._build_legacy_registrations()
-    assert [r.api_id for r in regs] == ["gridscan"]
+    assert "cardano_kb" not in [r.api_id for r in regs]

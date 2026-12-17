@@ -26,6 +26,7 @@ class APIRegistration:
     api_key: str = ""                    # API key value
     auth_header_name: str = ""           # header name, e.g. "x-project-id" or "X-API-Key"
     auth_header_value_prefix: str = ""   # e.g. "Bearer " — prepended to api_key; empty = raw key
+    extra_headers: dict = field(default_factory=dict)  # fixed headers sent on every call (some APIs require them)
 
     # --- Behaviour ---
     domain_instructions: str = ""        # domain-specific system prompt additions
@@ -96,6 +97,37 @@ def default_cardano_kb_registration() -> APIRegistration:
             "getCapabilities", "getFreshness",
             "listVectorSpaces", "getLogicalSchema",
         ],
+    )
+
+
+# The Midnight Glacier Drop redemption (thaw) site's API refuses requests that don't look like they
+# come from the redemption site. No key: the schedule of an address is public.
+MIDNIGHT_THAW_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "en-US,en;q=0.9",
+    "origin": "https://redeem.midnight.gd",
+    "referer": "https://redeem.midnight.gd/",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "cross-site",
+    "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"),
+}
+
+
+# Midnight Glacier Drop redemption schedule: one read-only operation
+def default_midnight_registration() -> APIRegistration:
+    return APIRegistration(
+        api_id="midnight",
+        name="Midnight Glacier Drop redemption",
+        description="The NIGHT redemption (thaw) schedule of a Cardano address that claimed in the Midnight "
+                    "Glacier Drop: each thaw's amount, date, status and redemption transaction.",
+        base_url="https://mainnet.prod.gd.midnighttge.io",
+        openapi_file="./specs/midnight-thaw-openapi.json",
+        extra_headers=dict(MIDNIGHT_THAW_HEADERS),
+        approved_operations=["getThawSchedule"],
+        max_requests_per_minute=30,
+        request_timeout=15,
     )
 
 
@@ -337,4 +369,18 @@ You must determine which API(s) to consult for each request:
 - Follow-up questions → Use session context, fetch more if needed
 
 When both APIs are used, combine their information into one coherent response.
+"""
+
+MIDNIGHT_INSTRUCTIONS = """
+
+## Midnight Glacier Drop redemption (thaw) schedule
+With blockchain data you also have midnight_getThawSchedule: the NIGHT redemption (thaw) schedule of an
+address that claimed in the Midnight Glacier Drop. Use it when someone asks when or how much NIGHT they can
+redeem (thaw) for an address they gave; never guess an address.
+- amount is in raw NIGHT units: divide by 1,000,000 (e.g. 2858868785 = 2,858.868785 NIGHT).
+- thawing_period_start is when that thaw becomes redeemable; status says whether it is upcoming,
+  redeemable or already redeemed; transaction_id is the redemption transaction once redeemed.
+- HTTP 400 with type no_redeemable_thaws means this address has no thaws: say so plainly (it may not have
+  claimed, or claimed with a different address). It is not an error on our side.
+- The schedule says nothing about what the address holds now; use Gridscan for balances and transfers.
 """

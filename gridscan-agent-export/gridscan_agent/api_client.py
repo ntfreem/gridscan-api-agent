@@ -13,7 +13,7 @@ import asyncio
 import logging
 import re
 from collections import deque
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import quote
 
 import httpx
@@ -166,6 +166,7 @@ class GridscanAPIClient:
         api_id: str = "gridscan",
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown: float = 30.0,
+        extra_headers: Optional[dict] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -173,6 +174,7 @@ class GridscanAPIClient:
         self.auth_header_name = auth_header_name
         self.auth_header_value_prefix = auth_header_value_prefix
         self.api_id = api_id
+        self.extra_headers = dict(extra_headers or {})
         self.rate_limiter = RateLimiter(max_per_minute)
         self.circuit_breaker = CircuitBreaker(circuit_breaker_threshold, circuit_breaker_cooldown)
         self._client = httpx.AsyncClient(timeout=timeout)
@@ -279,7 +281,7 @@ class GridscanAPIClient:
         await self.rate_limiter.acquire()
 
         url = f"{self.base_url}{path}"
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **self.extra_headers}
         api_key = acc.kb_key if (is_kb and acc is not None) else self.api_key
         if api_key and self.auth_header_name:
             value = f"{self.auth_header_value_prefix}{api_key}" if self.auth_header_value_prefix else api_key

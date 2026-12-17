@@ -35,7 +35,7 @@ from typing import Any, Optional
 PUBLIC_CLASSES = frozenset({"public_web", "org_faq"})
 ALL_CLASSES = frozenset({"public_web", "org_faq", "internal_tech_note", "uploaded_document",
                          "customer_ticket_solution"})
-KNOWN_APIS = frozenset({"gridscan", "cardano_kb"})
+KNOWN_APIS = frozenset({"gridscan", "cardano_kb", "midnight"})
 _CALLER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
