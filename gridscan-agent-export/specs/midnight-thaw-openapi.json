@@ -1,0 +1,78 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Midnight Glacier Drop redemption (thaw) schedule",
+    "version": "1.0.0",
+    "description": "Read-only, public. The NIGHT redemption (thaw) schedule of a Cardano address that took part in the Midnight Glacier Drop."
+  },
+  "servers": [
+    {
+      "url": "https://mainnet.prod.gd.midnighttge.io"
+    }
+  ],
+  "paths": {
+    "/thaws/{address}/schedule": {
+      "get": {
+        "operationId": "getThawSchedule",
+        "tags": [
+          "redemption"
+        ],
+        "summary": "NIGHT redemption (thaw) schedule for a Glacier Drop address",
+        "description": "Each thaw (redemption instalment) of the address: its amount in raw NIGHT units (1 NIGHT = 1,000,000 units), the date its thawing period starts, its status (e.g. upcoming, redeemable, redeemed) and, once redeemed, the redemption transaction. HTTP 400 with type no_redeemable_thaws means the address has no thaws (it has no Glacier Drop allocation to redeem, or it was never claimed). Use only for an address the user gave.",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "path",
+            "required": true,
+            "description": "The Cardano address (addr1...) the NIGHT was claimed with.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]{20,130}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The thaw schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "thaws": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "amount": {
+                            "type": "integer",
+                            "description": "Raw NIGHT units (6 decimals)"
+                          },
+                          "thawing_period_start": {
+                            "type": "string",
+                            "description": "ISO date-time the thaw becomes redeemable"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "transaction_id": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Redemption transaction, once redeemed"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No thaws for this address (type no_redeemable_thaws), or a bad address"
+          }
+        }
+      }
+    }
+  }
+}

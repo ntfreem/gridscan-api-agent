@@ -14,6 +14,7 @@ from gridscan_agent.config import (
     AgentConfig,
     default_gridscan_registration,
     default_cardano_kb_registration,
+    default_midnight_registration,
     KB_INTERNAL_OPERATIONS,
     KB_EXCLUDED_OPERATIONS,
 )
@@ -190,6 +191,12 @@ class APIRegistry:
             kb.enabled = True
             result.append(kb)
 
+        # The Midnight redemption schedule needs no key, so it is on unless switched off.
+        if os.environ.get("MIDNIGHT_API_ENABLED", "true").lower() not in ("false", "0", "no"):
+            midnight = default_midnight_registration()
+            midnight.base_url = os.environ.get("MIDNIGHT_BASE_URL", "") or midnight.base_url
+            result.append(midnight)
+
         return result
 
     async def _init_api(self, entry: APIEntry):
@@ -254,6 +261,7 @@ class APIRegistry:
             auth_header_name=reg.auth_header_name,
             auth_header_value_prefix=reg.auth_header_value_prefix,
             api_id=reg.api_id,
+            extra_headers=reg.extra_headers,
         )
 
         entry.healthy = True
@@ -277,6 +285,10 @@ class APIRegistry:
                     f"{entry.registration.base_url}/v1/health",
                     timeout=5,
                 )
+            elif not (entry.registration.openapi_url or api_id == "gridscan"):
+                # No health endpoint and no remote spec (Midnight): any answer below 500 means it is up.
+                resp = await entry.client._client.get(
+                    entry.registration.base_url, headers=entry.registration.extra_headers, timeout=5)
             else:
                 # Gridscan doesn't have a standard health endpoint; try the spec URL
                 resp = await entry.client._client.get(

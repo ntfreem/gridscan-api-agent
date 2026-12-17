@@ -27,6 +27,7 @@ import litellm
 from gridscan_agent.config import (
     AgentConfig,
     CARDANO_KB_INSTRUCTIONS,
+    MIDNIGHT_INSTRUCTIONS,
     ROUTING_PREAMBLE,
     GRIDSCAN_PRIORITY_OPERATIONS,
     KB_PRIORITY_OPERATIONS,
@@ -52,6 +53,9 @@ _FOLLOW_UP_PATTERNS = re.compile(
 
 # A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
 LOAD_MORE_TOOLS = "load_more_tools"
+# The two APIs routing chooses between. Midnight's redemption schedule is on-chain-adjacent data, so it
+# comes with Gridscan whenever Gridscan is offered (and the caller may use it).
+CORE_APIS = frozenset({"gridscan", "cardano_kb"})
 
 
 def _load_more_tools_def(api_ids) -> dict:
@@ -216,7 +220,8 @@ class GridscanAgent:
             total_tools = sum(e["tools_loaded"] for e in summary.values())
             # Multi-API mode only when at least two APIs really loaded tools: an API that failed to
             # load would otherwise be routed to with no tools to call.
-            if sum(1 for e in summary.values() if e["tools_loaded"] > 0) > 1:
+            # Midnight's single redemption tool only joins a multi-API setup; it does not make one.
+            if sum(1 for k, e in summary.items() if k in CORE_APIS and e["tools_loaded"] > 0) > 1:
                 # Multi-API mode active
                 self._v2_mode = True
                 self._tools = self._registry.all_tools
@@ -273,6 +278,8 @@ class GridscanAgent:
             preamble = ROUTING_PREAMBLE
             if selected_apis and "cardano_kb" in selected_apis:
                 preamble += CARDANO_KB_INSTRUCTIONS
+            if selected_apis and "midnight" in selected_apis:
+                preamble += MIDNIGHT_INSTRUCTIONS
             base = preamble + "\n\n" + base
             # Tool hierarchy note: when using priority subset, tell the model more are available
             if priority_mode:
@@ -339,7 +346,7 @@ class GridscanAgent:
     _ROUTE_CLASSIFICATION_PROMPT = """Classify this user message into exactly one routing category for a Cardano blockchain assistant.
 
 The assistant has two data sources:
-1. GRIDSCAN — live blockchain data: transactions, blocks, epochs, addresses, stake accounts, pools, delegation, rewards, governance votes, DReps, assets, network stats
+1. GRIDSCAN — live blockchain data: transactions, blocks, epochs, addresses, stake accounts, pools, delegation, rewards, governance votes, DReps, assets, network stats, and the Midnight Glacier Drop NIGHT redemption (thaw) schedule of an address
 2. KNOWLEDGE_BASE — technical documentation: CIPs, protocol specs, developer guides, Cardano concepts, staking/governance/eUTXO explanations, Plutus/Marlowe smart contracts
 
 Categories:
@@ -440,7 +447,7 @@ Reply with ONLY the category name, nothing else."""
             return {"gridscan", "cardano_kb"}
 
         # Only route if we actually have both APIs
-        available = {a for a in self._registry.api_ids if self._registry.get_tools(a)} if self._v2_mode else {"gridscan"}
+        available = ({a for a in self._registry.api_ids if self._registry.get_tools(a)} & CORE_APIS) if self._v2_mode else {"gridscan"}
         if len(available) < 2:
             return available
 
@@ -493,6 +500,14 @@ Reply with ONLY the category name, nothing else."""
             return {"gridscan", "cardano_kb"}
         else:  # "both" or any fallback
             return {"gridscan", "cardano_kb"}
+
+    def _with_companion_apis(self, selected: set[str], acc) -> set[str]:
+        """Gridscan brings the Midnight redemption schedule along, when it is loaded and the caller may use it."""
+        selected = set(selected)
+        if ("gridscan" in selected and self._registry.get_tools("midnight")
+                and (acc is None or "midnight" in acc.apis)):
+            selected.add("midnight")
+        return selected
 
     def _get_tools_for_apis(self, api_ids: set[str], priority_only: bool = False) -> tuple[list[dict], list[dict]]:
         """Get tool lists (internal + OpenAI format) for the selected APIs.
@@ -791,11 +806,12 @@ Reply with ONLY the category name, nothing else."""
             if acc is not None:
                 # The caller's limits (access.py) win over routing: never offer an API it may not use.
                 selected_apis = (set(selected_apis) & acc.apis) or set(acc.apis)
+            selected_apis = self._with_companion_apis(selected_apis, acc)
             # Tool hierarchy: use priority subset for combined routing to reduce token overhead
-            use_priority = len(selected_apis) > 1
+            use_priority = len(selected_apis & CORE_APIS) > 1
             active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
             if use_priority:
-                active_oai_tools.append(_load_more_tools_def(selected_apis))
+                active_oai_tools.append(_load_more_tools_def(selected_apis & CORE_APIS))
             # Build a focused tool_map for this request
             active_tool_map = {t["name"]: t for t in active_tools}
         else:
@@ -935,7 +951,7 @@ Reply with ONLY the category name, nothing else."""
                         self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {}, payload)
                         # Track which API was consulted in session memory
                         memory = self._context.get_memory(session_id)
-                        memory.last_api_consulted = api_id
+                        memory.last_api_consulted = "gridscan" if api_id == "midnight" else api_id
                         # KB-specific: remember entry_ids, chunk_ids from KB results
                         if api_id == "cardano_kb" and isinstance(payload, dict):
                             self._remember_kb_references(memory, tool_name, payload)
@@ -965,8 +981,8 @@ Reply with ONLY the category name, nothing else."""
 
                 # V2: Dynamic API expansion — if the model's response indicates
                 # it needs the other API, expand tools and retry (once only)
-                if self._v2_mode and not expanded_once and len(selected_apis) < 2:
-                    other_api = {"gridscan", "cardano_kb"} - selected_apis
+                if self._v2_mode and not expanded_once and len(selected_apis & CORE_APIS) < 2:
+                    other_api = set(CORE_APIS) - selected_apis
                     acc = access.current.get()
                     if acc is not None:
                         other_api &= set(acc.apis)
@@ -975,6 +991,7 @@ Reply with ONLY the category name, nothing else."""
                         # Add the other API's tools — full set for the expanded API
                         new_api = other_api.pop()
                         selected_apis.add(new_api)
+                        selected_apis = self._with_companion_apis(selected_apis, acc)
                         active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=False)
                         active_tool_map = {t["name"]: t for t in active_tools}
                         logger.info(f"V2: Dynamically expanding to include '{new_api}'")
@@ -999,7 +1016,7 @@ Reply with ONLY the category name, nothing else."""
                 else:
                     reply_text = self._context.expand_shortened(session_id, reply_text)
 
-                if self._v2_mode and len(apis_actually_used) > 1:
+                if self._v2_mode and len(apis_actually_used & CORE_APIS) > 1:
                     self._context.get_memory(session_id).last_api_consulted = "both"
                 self._context.add_assistant_message(session_id, reply_text)
                 return {
