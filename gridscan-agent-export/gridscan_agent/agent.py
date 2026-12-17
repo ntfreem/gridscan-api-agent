@@ -250,6 +250,14 @@ class GridscanAgent:
         r'|(?:current|latest|recent|last)\s+(?:(?:cardano|network|mainnet|chain)\s+)?(?:epoch|block|slot)'  # Live data
         r'|(?:balance|utxo|delegation)\s+(?:of|for)\b'
         r'|show\s+me\s+(?:the\s+)?(?:transaction|tx|block|address|balance)'
+        # Live network figures asked for without an identifier
+        r'|\b(?:(?:current|latest)\s+)?ada\s+price\b|\bprice\s+of\s+ada\b|\b(?:current|latest)\s+price\b'
+        r'|\btreasury\s+(?:balance|size|amount|holdings?)\b|\b(?:in|of)\s+the\s+(?:cardano\s+)?treasury\s+(?:right\s+)?now\b'
+        r'|\b(?:current|latest)\s+(?:cardano\s+)?treasury\b|\bhow\s+much\s+(?:ada\s+)?is\s+in\s+the\s+(?:cardano\s+)?treasury\b'
+        r'|\b(?:(?:current|latest)\s+)?(?:circulating|current|total)\s+(?:ada\s+)?supply\b'
+        r'|\b(?:(?:current|latest)\s+)?total\s+(?:active\s+|live\s+|delegated\s+)?stake\b'
+        r'|\b(?:current|latest)\s+(?:protocol\s+|governance\s+|network\s+)?parameters?\b'
+        r'|\b(?:current|latest)\s+(?:\w+\s+){0,2}thresholds?\b'
         r')'
     )
 
@@ -257,7 +265,7 @@ class GridscanAgent:
         r'(?i)(?:'
         r'cip[\s-]?\d+'                           # CIP reference
         r'|what\s+is\s+(?:a|an)\s+\w+'            # "what is a DRep": a concept
-        r'|how\s+does\s+\w+\s+work'               # "how does staking work"
+        r'|how\s+(?:does|do)\s+(?:the\s+|an?\s+)?\w+\s+work'  # "how does (the) staking work"
         r'|(?:explain|describe)\s+(?:the\s+)?(?:eutxo|plutus|marlowe|ouroboros|shelley|byron|conway|babbage|alonzo|allegra|mary)'
         r'|documentation\s+(?:about|on|for)'
         r'|technical\s+(?:specification|note|guide)\b'
@@ -401,13 +409,15 @@ Reply with ONLY the category name, nothing else."""
         # block"); a separate concept clause next to a data request makes the message ambiguous.
         weak = any(not any(s < ge and gs < e for gs, ge in gs_spans)
                    for s, e in (m.span() for m in self._KB_WEAK.finditer(msg)))
-        kb_match = bool(self._KB_DETERMINISTIC.search(msg)) or weak
+        kb_strong = bool(self._KB_DETERMINISTIC.search(msg))
 
-        if gs_match and not kb_match:
+        if gs_match and not (kb_strong or weak):
             logger.info(f"Routing (deterministic): GRIDSCAN — '{msg[:60]}'")
             return {"gridscan"}
 
-        if kb_match and not gs_match:
+        # A weak "what is the X" match alone is not enough to drop Gridscan ("what is the ADA price?"
+        # is live data); only a strong KB pattern routes to the KB deterministically.
+        if kb_strong and not gs_match:
             logger.info(f"Routing (deterministic): KB — '{msg[:60]}'")
             return {"cardano_kb"}
 
