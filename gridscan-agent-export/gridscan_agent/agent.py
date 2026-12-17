@@ -31,6 +31,7 @@ from gridscan_agent.config import (
     GRIDSCAN_PRIORITY_OPERATIONS,
     KB_PRIORITY_OPERATIONS,
 )
+from gridscan_agent import access
 from gridscan_agent.spec_loader import load_openapi_spec, build_tool_definitions
 from gridscan_agent.api_client import GridscanAPIClient
 from gridscan_agent.registry import APIRegistry
@@ -86,6 +87,54 @@ def _get_emergent_proxy_url():
 # The Anthropic key sent with the current /api/chat request (BridgeBot's API Integrations key), if any.
 # A ContextVar, so concurrent chats never mix keys. Used for that request only; never stored or logged.
 request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar("request_api_key", default="")
+
+EVIDENCE_CONTENT_CHARS = 6000
+_EVIDENCE_FIELDS = ("chunk_id", "entry_id", "instance_id", "title", "type", "kind", "data_class", "part",
+                    "parts", "priority", "tags", "category")
+
+
+def evidence_record(node: dict) -> dict:
+    """One Knowledge Base record as returned to callers: identifiers, class, citation URL and text."""
+    rec = {k: node.get(k) for k in _EVIDENCE_FIELDS if node.get(k) is not None}
+    meta = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+    for k in ("tags", "priority", "category", "is_active"):     # entries carry these under metadata
+        if k not in rec and meta.get(k) is not None:
+            rec[k] = meta[k]
+    prov = node.get("provenance") if isinstance(node.get("provenance"), dict) else {}
+    cite = prov.get("citation") if isinstance(prov.get("citation"), dict) else {}
+    url = prov.get("url") or prov.get("canonical_url") or cite.get("url") or node.get("url")
+    if url:
+        rec["url"] = url
+    content = node.get("content")
+    if isinstance(content, str):
+        rec["content"] = content[:EVIDENCE_CONTENT_CHARS]
+    scores = node.get("scores") if isinstance(node.get("scores"), dict) else {}
+    if scores.get("hybrid") is not None:
+        rec["score"] = scores["hybrid"]
+    return rec
+
+
+def collect_evidence(out: list, payload: Any) -> None:
+    """Add the Knowledge Base records in an (already access-filtered) payload to `out`, once each."""
+    seen = {(e.get("chunk_id"), e.get("entry_id")) for e in out}
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            if node.get("entry_id") and node.get("data_class") and isinstance(node.get("content"), str):
+                key = (node.get("chunk_id"), node.get("entry_id"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(evidence_record(node))
+                return
+            for v in node.values():
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            for v in node[:50]:
+                walk(v, depth + 1)
+
+    walk(payload)
 
 
 class GridscanAgent:
@@ -738,6 +787,10 @@ Reply with ONLY the category name, nothing else."""
         # V2: Route to appropriate API(s)
         if self._v2_mode:
             selected_apis = await self._route_request(actual_message, session_id)
+            acc = access.current.get()
+            if acc is not None:
+                # The caller's limits (access.py) win over routing: never offer an API it may not use.
+                selected_apis = (set(selected_apis) & acc.apis) or set(acc.apis)
             # Tool hierarchy: use priority subset for combined routing to reduce token overhead
             use_priority = len(selected_apis) > 1
             active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
@@ -760,6 +813,7 @@ Reply with ONLY the category name, nothing else."""
             system_prompt += "\n\nIMPORTANT: The user wants RAW JSON output. After calling the API, return the COMPLETE unformatted JSON response in a code block. Do NOT summarize, do NOT omit any fields, do NOT add commentary. Just the raw JSON."
 
         tool_calls_made = []
+        evidence: list[dict] = []          # Knowledge Base records retrieved this turn, for attribution
         raw_json_responses = [] if raw_mode else None
         total_input_tokens = 0
         total_output_tokens = 0
@@ -821,6 +875,7 @@ Reply with ONLY the category name, nothing else."""
                     "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
                     "apis_used": sorted(apis_actually_used),
+                    "evidence": evidence,
                 }
 
             # Token usage
@@ -884,6 +939,8 @@ Reply with ONLY the category name, nothing else."""
                         # KB-specific: remember entry_ids, chunk_ids from KB results
                         if api_id == "cardano_kb" and isinstance(payload, dict):
                             self._remember_kb_references(memory, tool_name, payload)
+                        if api_id == "cardano_kb":
+                            collect_evidence(evidence, payload)
                     tool_calls_made.append({"tool": tool_name, **call, "arguments": args})
 
                     if raw_mode:
@@ -910,6 +967,9 @@ Reply with ONLY the category name, nothing else."""
                 # it needs the other API, expand tools and retry (once only)
                 if self._v2_mode and not expanded_once and len(selected_apis) < 2:
                     other_api = {"gridscan", "cardano_kb"} - selected_apis
+                    acc = access.current.get()
+                    if acc is not None:
+                        other_api &= set(acc.apis)
                     if other_api and self._needs_other_api(reply_text, other_api):
                         expanded_once = True
                         # Add the other API's tools — full set for the expanded API
@@ -951,6 +1011,7 @@ Reply with ONLY the category name, nothing else."""
                     "key_source": "request" if request_api_key.get() else "operator",
                     "raw_json": raw_json_responses,
                     "apis_used": sorted(apis_actually_used),
+                    "evidence": evidence,
                 }
 
         return {
@@ -962,6 +1023,7 @@ Reply with ONLY the category name, nothing else."""
             "key_source": "request" if request_api_key.get() else "operator",
             "raw_json": raw_json_responses,
             "apis_used": sorted(apis_actually_used),
+            "evidence": evidence,
         }
 
     def _needs_other_api(self, reply_text: str, other_apis: set[str]) -> bool:
