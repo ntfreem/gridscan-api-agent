@@ -96,11 +96,12 @@ async def test_data_questions_route_to_gridscan_without_a_model_call(question):
 
 
 async def test_concept_question_with_the_still_routes_to_kb():
+    # Since D1 a weak "what is the X" match is decided by the classifier, not deterministically.
     agent, _ = _v2_agent()
 
-    async def no_llm(*a, **k):
-        raise AssertionError("classifier should not be needed")
-    agent._classify_with_llm = no_llm
+    async def llm(*a, **k):
+        return "cardano_kb"
+    agent._classify_with_llm = llm
     assert await agent._route_request("What is the eUTXO model?", "s") == {"cardano_kb"}
 
 
@@ -235,14 +236,67 @@ def test_kb_instructions_cover_an_unavailable_knowledge_base():
         assert phrase in ins
 
 
+def _no_classifier(agent, monkeypatch):
+    async def classify(msg, session_id):
+        raise AssertionError(f"classifier called for {msg!r}")
+    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+
+
 @pytest.mark.parametrize("msg,expected", [
     ("What is the latest block?", {"gridscan"}),
     ("What is the current Cardano epoch?", {"gridscan"}),
-    ("What is the eUTXO model?", {"cardano_kb"}),
+    ("What is CIP-30?", {"cardano_kb"}),
+    ("How does staking work?", {"cardano_kb"}),
 ])
-def test_deterministic_routes_after_precutover_fix(msg, expected):
+def test_deterministic_routes_after_precutover_fix(msg, expected, monkeypatch):
     agent, _ = _v2_agent()
+    _no_classifier(agent, monkeypatch)
     assert asyncio.run(agent._route_request(msg, "s")) == expected
+
+
+@pytest.mark.parametrize("msg", [
+    "What is the current ADA price?",
+    "What is the ADA price?",
+    "What is the price of ADA in USD?",
+    "What is the current treasury balance?",
+    "How much ADA is in the Cardano treasury right now?",
+    "What is the current circulating supply?",
+    "What is the total stake right now?",
+    "What is the current DRep voting threshold?",
+    "What are the current protocol parameters?",
+])
+def test_live_network_figures_route_to_gridscan(msg, monkeypatch):
+    """Endpoint verification D1: these went to the KB only, so the Gridscan tools were never offered."""
+    agent, _ = _v2_agent()
+    _no_classifier(agent, monkeypatch)
+    assert asyncio.run(agent._route_request(msg, "s")) == {"gridscan"}
+
+
+@pytest.mark.parametrize("msg", ["What is the eUTXO model?", "What is the Ouroboros protocol?"])
+def test_weak_concept_match_alone_goes_to_the_classifier(msg, monkeypatch):
+    agent, _ = _v2_agent()
+    asked = []
+
+    async def classify(m, session_id):
+        asked.append(m)
+        return "cardano_kb"
+    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+    assert asyncio.run(agent._route_request(msg, "s")) == {"cardano_kb"} and asked == [msg]
+
+
+@pytest.mark.parametrize("msg", [
+    "How does the treasury work and what is the current treasury balance?",
+    "What is the ADA price and how does staking work?",
+])
+def test_concept_plus_live_figure_is_ambiguous(msg, monkeypatch):
+    agent, _ = _v2_agent()
+    asked = []
+
+    async def classify(m, session_id):
+        asked.append(m)
+        return "both"
+    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+    assert asyncio.run(agent._route_request(msg, "s")) == {"gridscan", "cardano_kb"} and asked
 
 
 def test_concept_clause_next_to_a_data_request_is_not_routed_to_one_api(monkeypatch):
