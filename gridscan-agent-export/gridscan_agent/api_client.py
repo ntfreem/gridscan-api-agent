@@ -18,6 +18,8 @@ from urllib.parse import quote
 
 import httpx
 
+from gridscan_agent import access
+
 logger = logging.getLogger("gridscan_agent.api_client")
 
 
@@ -229,6 +231,19 @@ class GridscanAPIClient:
         if missing:
             return self._rejected(tool_def, "Missing required path parameter(s): " + ", ".join(missing))
 
+        # Per-caller limits (see access.py): which APIs, and for the Knowledge Base the caller's
+        # workspace, knowledge classes and Knowledge Base key. Nothing the model sends can widen them.
+        acc = access.current.get()
+        api_of_tool = tool_def.get("_api_id") or self.api_id
+        is_kb = api_of_tool == "cardano_kb"
+        if acc is not None and api_of_tool not in acc.apis:
+            return self._rejected(tool_def, f"The {api_of_tool} API is not available for this request.")
+        if is_kb and (acc is not None or access.enforced()):
+            reason = ("No caller context for a Knowledge Base request." if acc is None else
+                      access.limit_kb_request(acc, path_template, method, query_params, body_data))
+            if reason:
+                return self._rejected(tool_def, reason)
+
         # Circuit breaker: fast-fail if the API is in a failure state
         if not await self.circuit_breaker.allow_request():
             cb = self.circuit_breaker.get_status()
@@ -265,8 +280,9 @@ class GridscanAPIClient:
 
         url = f"{self.base_url}{path}"
         headers = {"Accept": "application/json"}
-        if self.api_key and self.auth_header_name:
-            value = f"{self.auth_header_value_prefix}{self.api_key}" if self.auth_header_value_prefix else self.api_key
+        api_key = acc.kb_key if (is_kb and acc is not None) else self.api_key
+        if api_key and self.auth_header_name:
+            value = f"{self.auth_header_value_prefix}{api_key}" if self.auth_header_value_prefix else api_key
             headers[self.auth_header_name] = value
 
         start = time.monotonic()
@@ -285,6 +301,9 @@ class GridscanAPIClient:
                 data = resp.json()
             except Exception:
                 data = resp.text
+
+            if is_kb and acc is not None and 200 <= resp.status_code < 300:
+                data = access.filter_kb_payload(data, acc)
 
             result = {
                 "success": 200 <= resp.status_code < 300,
@@ -332,6 +351,7 @@ class GridscanAPIClient:
             "duration_ms": duration_ms,
             "success": result["success"],
             "timestamp": time.time(),
+            "caller": acc.caller_id if acc is not None else None,
         }
         self._call_log.append(entry)
         self._count(entry)
