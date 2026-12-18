@@ -423,6 +423,34 @@ async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
             "duration_ms": r.get("duration_ms"), "data": r.get("data")}
 
 
+class IdentifyRequest(BaseModel):
+    text: str = Field(..., max_length=4000)
+    lookup: bool = True
+
+
+@app.post("/api/identify")
+async def identify(req: IdentifyRequest, request: Request):
+    """What each Cardano identifier in a text really is: payment or stake address, pool or DRep ID,
+    asset, transaction or block hash, and whether it's mistyped or cut off. Prefixes and checksums
+    are checked here; a 64-hex hash is looked up on GridScan (transaction, then block) when lookup is
+    on and the caller may use GridScan. No model is involved."""
+    if not _agent:
+        raise HTTPException(500, "Agent not initialized")
+    caller = _caller(request)
+    if access.enforced() and caller is None:
+        raise HTTPException(401, "Missing or wrong X-API-Key header")
+    if not _agent._initialized:
+        await _agent.initialize()
+    acc = access.access_for(caller, _workspace(request)) if caller else None
+    token = access.current.set(acc) if acc is not None else None
+    try:
+        found = await _agent.identify(req.text, probe=req.lookup)
+    finally:
+        if token is not None:
+            access.current.reset(token)
+    return {"identifiers": [i.to_dict() for i in found]}
+
+
 @app.post("/api/evidence")
 async def evidence(req: EvidenceRequest, request: Request):
     """Knowledge Base evidence for a question, chosen by this server (hybrid BM25 + semantic ranking,

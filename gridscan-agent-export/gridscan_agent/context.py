@@ -119,6 +119,9 @@ class SessionMemory:
     # Cross-API context
     last_api_consulted: str = ""  # "gridscan", "cardano_kb", or "both"
 
+    # 64-hex hashes whose kind a GridScan lookup settled: value -> "tx_hash" or "block_hash"
+    checked_hashes: dict = field(default_factory=dict)
+
     def add(self, entity_type: str, value: str | int, set_last: bool = True):
         """Add an identifier to memory, keeping most recent first.
 
@@ -166,6 +169,19 @@ class SessionMemory:
             self.kb_concepts.remove(concept)
         self.kb_concepts.insert(0, concept)
         del self.kb_concepts[20:]
+
+    def set_hash_kind(self, value: str, kind: str):
+        """Record what a lookup found a 64-hex hash to be, and file it under that kind (it was filed
+        as a tx hash when the user's message was read, unless the word "block" came before it)."""
+        self.checked_hashes[value] = kind
+        while len(self.checked_hashes) > 50:
+            self.checked_hashes.pop(next(iter(self.checked_hashes)))
+        for other in ("tx_hash", "block_hash"):
+            target = getattr(self, _LIST_FOR[other])
+            if other != kind and value in target:
+                target.remove(value)
+        was_last = self.last_entity_value == value
+        self.add(kind, value, set_last=was_last)
 
     def seen_as_block_hash(self, value: str) -> bool:
         """Whether an API result showed this value as a block hash: a block field, or the "hash"
