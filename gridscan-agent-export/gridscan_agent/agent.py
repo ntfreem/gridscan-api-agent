@@ -37,6 +37,7 @@ from gridscan_agent.spec_loader import load_openapi_spec, build_tool_definitions
 from gridscan_agent.api_client import GridscanAPIClient
 from gridscan_agent.registry import APIRegistry
 from gridscan_agent.context import ConversationContext, SessionMemory
+from gridscan_agent import identifiers
 
 logger = logging.getLogger("gridscan_agent")
 
@@ -56,6 +57,10 @@ LOAD_MORE_TOOLS = "load_more_tools"
 # The two APIs routing chooses between. Midnight's redemption schedule is on-chain-adjacent data, so it
 # comes with Gridscan whenever Gridscan is offered (and the caller may use it).
 CORE_APIS = frozenset({"gridscan", "cardano_kb"})
+# Transaction and block hashes look the same (64 hex), so a pasted one is looked up to see which it is:
+# GridScan's transaction endpoint first, then its block endpoint. At most this many per message.
+HASH_PROBES = (("tx_hash", "/api/txs/{hash}"), ("block_hash", "/api/blocks/{hash_or_number}"))
+MAX_HASH_PROBES = 3
 
 
 def _load_more_tools_def(api_ids) -> dict:
@@ -561,6 +566,77 @@ Reply with ONLY the category name, nothing else."""
                              "the full value there, or ask the user for it.")
         return "\n".join(lines)
 
+    def _gridscan_get_tool(self, path: str) -> tuple[Any, dict | None]:
+        """(client, tool_def) for GridScan's GET endpoint at path, or (None, None) when it isn't loaded."""
+        tools = self._registry.get_tools("gridscan") if self._v2_mode else self._tools
+        for t in tools:
+            if t.get("_path") == path and t.get("_method") == "GET":
+                client = self._registry.get_client("gridscan") if self._v2_mode else self._api
+                return client, t
+        return None, None
+
+    async def _probe_hash(self, value: str) -> tuple[str | None, str]:
+        """What a 64-hex hash is on chain: ("tx_hash" | "block_hash", how it was found), or (None, why not)."""
+        tried = False
+        for kind, path in HASH_PROBES:
+            client, tool = self._gridscan_get_tool(path)
+            if not client:
+                continue
+            tried = True
+            param = re.search(r"\{(\w+)\}", path).group(1)
+            r = await client.call_tool(tool, {param: value})
+            if r.get("success"):
+                return kind, f"GET {path}"
+            if r.get("status_code") not in (400, 404):
+                return None, f"not looked up: GridScan returned HTTP {r.get('status_code')}"
+        if not tried:
+            return None, "not looked up: GridScan isn't available"
+        return None, ("GridScan has no transaction or block with this hash: it may be from a testnet, not on "
+                      "chain yet, or mistyped")
+
+    async def identify(self, text: str, session_id: str | None = None, probe: bool = True) -> list:
+        """The identifiers in text, each saying what it really is. A valid 64-hex hash is looked up
+        (transaction, then block) when the caller may use GridScan; what a lookup settles is
+        remembered for the session, so the same hash isn't looked up twice."""
+        idents = identifiers.find_identifiers(text)
+        memory = self._context.get_memory(session_id) if session_id else None
+        acc = access.current.get()
+        can_probe = probe and (acc is None or "gridscan" in acc.apis)
+        probes = 0
+        for ident in idents:
+            if ident.kind != "hash" or not ident.valid:
+                continue
+            known = memory.checked_hashes.get(ident.value) if memory else None
+            if not known and memory and memory.seen_as_block_hash(ident.value):
+                known = "block_hash"
+            if known:
+                ident.kind = known
+                continue
+            if not can_probe or probes >= MAX_HASH_PROBES:
+                ident.details["lookup"] = "not looked up, so which one it is isn't known"
+                continue
+            probes += 1
+            try:
+                kind, how = await self._probe_hash(ident.value)
+            except Exception as e:
+                kind, how = None, f"not looked up: {type(e).__name__}"
+            if kind:
+                ident.kind = kind
+                ident.details["found_by"] = how
+                if memory:
+                    memory.set_hash_kind(ident.value, kind)
+            else:
+                ident.details["lookup"] = how
+        return idents
+
+    async def _identifier_note(self, session_id: str, message: str) -> str:
+        """What each identifier in the user's message really is, for the system prompt ("" if none)."""
+        try:
+            return identifiers.note(await self.identify(message, session_id))
+        except Exception as e:
+            logger.warning(f"Identifier check failed: {type(e).__name__}: {e}")
+            return ""
+
     def _build_litellm_params(self, messages: list, system_prompt: str, tools: list[dict] | None = None) -> dict:
         """Build the litellm.acompletion() params for either Emergent or raw Anthropic."""
         full_messages = [{"role": "system", "content": system_prompt}] + messages
@@ -823,8 +899,10 @@ Reply with ONLY the category name, nothing else."""
 
         apis_actually_used: set[str] = set()
 
+        # Fixed lookups (/raw) name exactly the calls to make, so they get no identifier check.
+        id_note = "" if raw_mode else await self._identifier_note(session_id, actual_message)
         system_prompt = self._build_system_prompt(session_id, selected_apis, priority_mode=use_priority)
-        system_prompt += self._partial_reference_note(session_id, actual_message)
+        system_prompt += self._partial_reference_note(session_id, actual_message) + id_note
         if raw_mode:
             system_prompt += "\n\nIMPORTANT: The user wants RAW JSON output. After calling the API, return the COMPLETE unformatted JSON response in a code block. Do NOT summarize, do NOT omit any fields, do NOT add commentary. Just the raw JSON."
 
@@ -1003,7 +1081,7 @@ Reply with ONLY the category name, nothing else."""
                         )
                         oai_messages.append({"role": "user", "content": expansion_note})
                         system_prompt = self._build_system_prompt(session_id, selected_apis)
-                        system_prompt += self._partial_reference_note(session_id, actual_message)
+                        system_prompt += self._partial_reference_note(session_id, actual_message) + id_note
                         continue
 
                 # In raw mode, override the reply with the actual raw JSON
