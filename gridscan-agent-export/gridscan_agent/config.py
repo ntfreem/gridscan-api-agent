@@ -383,4 +383,6 @@ redeem (thaw) for an address they gave; never guess an address.
 - HTTP 400 with type no_redeemable_thaws means this address has no thaws: say so plainly (it may not have
   claimed, or claimed with a different address). It is not an error on our side.
 - The schedule says nothing about what the address holds now; use Gridscan for balances and transfers.
+- An address with no on-chain history (a Gridscan result with no_history) can still have a thaw schedule:
+  check it anyway when the question is about redemption.
 """
