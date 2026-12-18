@@ -79,6 +79,28 @@ def _load_more_tools_def(api_ids) -> dict:
     }
 
 
+NO_HISTORY_MESSAGE = (
+    "This is a valid Cardano {label}, but it has no transactions on chain yet: GridScan has no record of it "
+    "because it has never been used. Tell the user plainly that it has no transaction history (nothing received, "
+    "no balance); this is not an error, so don't mention HTTP codes. If they asked about the Midnight Glacier Drop "
+    "or NIGHT redemption, still check its redemption (thaw) schedule with midnight_getThawSchedule: that doesn't "
+    "depend on on-chain history.")
+
+
+def _unused_identifier(arguments: dict) -> dict | None:
+    """The answer for a GridScan 404 on a valid address or stake address: it has never been used."""
+    for name in ("address", "stake_address"):
+        value = arguments.get(name) if isinstance(arguments, dict) else None
+        if not isinstance(value, str):
+            continue
+        ident = identifiers.classify(value)
+        if ident.valid and ident.kind in ("payment_address", "stake_address", "byron_address"):
+            return {"no_history": True, name: value, "transactions": 0,
+                    "message": NO_HISTORY_MESSAGE.format(
+                        label=ident.label.removeprefix("a ").removeprefix("Cardano ").split(",")[0])}
+    return None
+
+
 def _is_follow_up(message: str) -> bool:
     """Detect whether a message is a conversational follow-up to previous context."""
     return bool(_FOLLOW_UP_PATTERNS.search(message.strip()))
@@ -783,6 +805,12 @@ Reply with ONLY the category name, nothing else."""
                 "status_code": result["status_code"],
                 "message": result["data"],
             }
+
+        if api_id == "gridscan" and call["status_code"] == 404 and (unused := _unused_identifier(arguments)):
+            # GridScan has no record of an address that has never been used: that's an answer, not an error.
+            payload = unused
+            call["success"] = True
+            call["no_history"] = True
 
         # V2: Only apply Gridscan-specific preprocessing to Gridscan results
         if api_id == "gridscan":
